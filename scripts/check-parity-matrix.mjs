@@ -14,7 +14,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadRunManifest, replaceGeneratedBlock } from "./gen-benchmark-docs.mjs";
+import {
+  loadRunManifest,
+  replaceGeneratedBlock,
+  validateManifestSampling,
+} from "./gen-benchmark-docs.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -408,6 +412,7 @@ function loadManifestReadOnly(absPath, cache) {
       } else if (!raw.tools || typeof raw.tools !== "object" || Array.isArray(raw.tools)) {
         result = { error: 'manifest is missing "tools" object' };
       } else {
+        validateManifestSampling(raw, path.basename(absPath));
         result = { manifest: raw };
       }
     } else if (
@@ -503,6 +508,7 @@ function findManifestTool(manifest, toolId, toolName) {
 const DIMENSION_METRICS = {
   index_build_incremental_time: (m) => ["cold", "refresh", "edit"].includes(m.stage),
   store_size: (m) => typeof m.store_mib === "number",
+  install_footprint: (m) => typeof m.peak_rss_mib === "number",
   query_latency: (m) => ["query_search", "callers", "mcp_search"].includes(m.stage) || (typeof m.symbol === "string" && typeof m.median === "number"),
 };
 

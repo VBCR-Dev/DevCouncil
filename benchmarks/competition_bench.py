@@ -2122,6 +2122,28 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
     return 0
 
 
+def _reset_cold_state(state: Path, root: Path, db_path: Path | None = None) -> None:
+    """Clear previous build indexes/caches so each cold repeat starts cold."""
+    keep = {"repo", "revision.json", "source-manifest.json"}
+    if state.exists():
+        for child in state.iterdir():
+            if child.name in keep:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+    if db_path is not None:
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{db_path}{suffix}")
+            if p.exists() or p.is_symlink():
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink(missing_ok=True)
+    run(["git", "clean", "-fdx", "-q"], cwd=root)
+
+
 def latency_mode(
     args: argparse.Namespace,
     config: dict,
@@ -2177,8 +2199,8 @@ def latency_mode(
         name = repo["name"]
         if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
             raise BenchError("repository name must be a safe directory component")
-        adapters, envs, baselines = {}, {}, {}
-        cold_failed = []
+        setup_adapters, setup_envs, baselines = {}, {}, {}
+        cbm_persistence = _resolve_cbm_persistence(args, config)
         for key, tool in arms:
             prefix = f"{name}-{key}"
             state = out / prefix
@@ -2189,7 +2211,6 @@ def latency_mode(
             run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
-            cbm_persistence = _resolve_cbm_persistence(args, config)
             env = bench_env(state, tool)
             adapter = Adapter(tool, binary_paths[key], root, state, prefix,
                               custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
@@ -2200,21 +2221,70 @@ def latency_mode(
                 if locations["root"] != str(root):
                     raise BenchError("DevMap resolved a different repository")
                 adapter.db = Path(locations["db_path"])
-            cold = recorder.command(prefix + "-cold", adapter.build(True), root, env,
-                                    collect_instructions=collect_instructions)
-            if not cold["ok"]:
-                cold_failed.append(key)
-                continue
-            if tool == "cbm" and cbm_persistence:
-                store_bytes = measure_cbm_store_bytes(root, state)
-                save(state / "cbm-store-size.json", store_bytes)
-                cold["store_size_bytes"] = store_bytes["total_bytes"]
-                cold["store_size_detail"] = store_bytes
-                report.setdefault("store_sizes", {})[prefix] = store_bytes
-            adapters[key], envs[key] = adapter, env
+            setup_adapters[key], setup_envs[key] = adapter, env
 
         if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
             raise BenchError(f"corpus bytes differ across arm clones: {name}")
+
+        # Counterbalanced, load-gated cold-build repeats so every arm records
+        # balanced n >= 2 cold samples and ends with a fresh index for edits.
+        cold_failed: list[str] = []
+        cold_succeeded: dict[str, int] = {key: 0 for key in names}
+        cold_executed: list[list[str]] = []
+        for round_index, order in enumerate(orders):
+            load_ok, load1 = check_host_load(max_load, load_fn)
+            if not load_ok:
+                rejected_rounds.append({
+                    "phase": "cold",
+                    "repository": name,
+                    "round": round_index,
+                    "load1": load1,
+                    "max_load": max_load,
+                })
+                continue
+            round_executed: list[str] = []
+            for position, arm in enumerate(order):
+                if arm in cold_failed:
+                    continue
+                adapter, env = setup_adapters[arm], setup_envs[arm]
+                prefix = f"{name}-{arm}"
+                _reset_cold_state(adapter.state, adapter.root, adapter.db)
+                load = load_fn()
+                cold = recorder.command(prefix + "-cold", adapter.build(True), adapter.root, env,
+                                        collect_instructions=collect_instructions)
+                verified = bool(cold["ok"])
+                cold.update({
+                    "arm": arm,
+                    "tool": adapter.tool,
+                    "scenario": "cold",
+                    "round": round_index,
+                    "position": position,
+                    "loadavg": load,
+                    "verified": verified,
+                    "semantic_status": "passed" if verified else "unverified",
+                })
+                cold_row = {k: cold[k] for k in ("arm", "scenario", "round", "position",
+                                                 "wall_ms", "verified", "loadavg", "measurement_id")}
+                if collect_instructions:
+                    cold_row["instructions_retired"] = cold.get("instructions_retired")
+                    cold_row["instructions_status"] = cold.get("instructions_status")
+                samples.append(cold_row)
+                if not verified:
+                    cold_failed.append(arm)
+                    continue
+                if adapter.tool == "cbm" and cbm_persistence:
+                    store_bytes = measure_cbm_store_bytes(adapter.root, adapter.state)
+                    save(adapter.state / "cbm-store-size.json", store_bytes)
+                    cold["store_size_bytes"] = store_bytes["total_bytes"]
+                    cold["store_size_detail"] = store_bytes
+                    report.setdefault("store_sizes", {})[prefix] = store_bytes
+                cold_succeeded[arm] += 1
+                round_executed.append(arm)
+            cold_executed.append(round_executed)
+
+        adapters = {key: setup_adapters[key] for key in names if key not in cold_failed and cold_succeeded[key] > 0}
+        envs = {key: setup_envs[key] for key in adapters}
+
         live_orders = [[arm for arm in order if arm in adapters] for order in orders]
         if cold_failed:
             report.setdefault("unbalanced", []).append({"repository": name, "cold_failed": cold_failed})
@@ -2330,6 +2400,8 @@ def latency_mode(
 
         report["repositories"].append({
             "name": name,
+            "cold_planned_orders": orders,
+            "cold_executed_orders": cold_executed,
             "planned_orders": live_orders,
             "executed_orders": executed,
             "source_verification": verifications,
@@ -2346,7 +2418,7 @@ def latency_mode(
     comparisons: dict[str, dict] = {}
     if names:
         baseline_arm = names[0]
-        for scenario in ("edit", "restore"):
+        for scenario in ("cold", "edit", "restore"):
             base_vals = [s["wall_ms"] for s in samples
                          if s["arm"] == baseline_arm and s["scenario"] == scenario and s["verified"]]
             for arm in names[1:]:

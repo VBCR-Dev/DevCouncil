@@ -25,7 +25,7 @@ import {
   isValidIsoDate,
   runParityMatrix,
 } from "./check-parity-matrix.mjs";
-import { validateManifest } from "./gen-benchmark-docs.mjs";
+import { assertSameSession, validateManifest } from "./gen-benchmark-docs.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -203,6 +203,14 @@ export function renderCompetitionReport(manifest) {
       `- **Load gate:** max 1m load \`${manifest.load_gate.max_load}\` (passed: \`${manifest.load_gate.passed}\`, observed range: \`[${manifest.load_gate.min_load?.toFixed?.(2) ?? "?"}, ${manifest.load_gate.max_observed_load?.toFixed?.(2) ?? "?"}]\`)`
     );
   }
+  const toolKeys = Object.keys(manifest.tools ?? {});
+  if (toolKeys.length === 2 && toolKeys.includes("devmap")) {
+    const peerKey = toolKeys.find((k) => k !== "devmap");
+    const peerLabel = manifest.tools[peerKey]?.label ?? peerKey;
+    lines.push(
+      `- **Session scope:** Pairwise session (\`${manifest.session_id}\`); compare DevMap only against ${peerLabel} in this session.`
+    );
+  }
 
   lines.push("", "## Tool Versions & Binary Digests (SHA-256)", "");
   lines.push("| Tool | Label | Version | Interface | SHA-256 |");
@@ -301,7 +309,7 @@ function buildQuerySummary(metrics, corpusName, toolKey, extraNote = "") {
   return `${parts.join(", ")} on ${corpusName}${suffix}`;
 }
 
-const PARITY_REFRESH_REF = /-parity-refresh\/summary\.json$/;
+const PARITY_REFRESH_REF = /-parity-refresh\/(?:[^/]+\/)?summary\.json$/;
 
 /**
  * Whether a refresh may write this cell. A refresh is two ungated rounds, so
@@ -342,10 +350,30 @@ function refreshMayWrite(cell, { allChecksPassed, currentSchema }) {
  */
 export function refreshParityMatrixData(currentData, inputs) {
   const doc = structuredClone(currentData);
-  const { competitionManifest, competitionRunDirRel, schemas, mcpToolCount, mcpCoreToolCount, updatedDate, onKept } = inputs;
+  const {
+    competitionManifest,
+    competitionRunDirRel,
+    competitionManifests,
+    schemas,
+    mcpToolCount,
+    mcpCoreToolCount,
+    updatedDate,
+    onKept,
+  } = inputs;
 
   if (!isValidIsoDate(updatedDate)) {
     throw new Error(`Invalid updatedDate: ${updatedDate}`);
+  }
+
+  const entries = Array.isArray(competitionManifests) && competitionManifests.length > 0
+    ? competitionManifests
+    : [{ manifest: competitionManifest, runDirRel: competitionRunDirRel }];
+
+  for (const entry of entries) {
+    if (!entry?.manifest || typeof entry.runDirRel !== "string") {
+      throw new Error("Each competition manifest entry must provide manifest and runDirRel");
+    }
+    assertSameSession([entry.manifest]);
   }
 
   doc.updated_date = updatedDate;
@@ -353,30 +381,22 @@ export function refreshParityMatrixData(currentData, inputs) {
   const findCell = (toolId, dimId) =>
     doc.cells.find((c) => c.tool_id === toolId && c.dimension_id === dimId);
 
-  const primaryCorpus = competitionManifest.corpora?.[0]?.name ?? "DevCouncil";
-  const primaryFiles = competitionManifest.corpora?.[0]?.files;
   const currentSchema = schemas.devmapStoreCurrent;
 
-  const manifestRef = `${competitionRunDirRel}/summary.json`;
-
-  // DevMap comes last, because its cells say whether the peers beside them
-  // were measured in this run.
-  const measuredTools = Object.entries(competitionManifest.tools)
-    .map(([benchKey, toolInfo]) => ({ benchKey, toolInfo, toolId: BENCH_KEY_TO_TOOL_ID[benchKey] ?? benchKey }))
-    .sort((a, b) => Number(a.toolId === "devmap") - Number(b.toolId === "devmap"));
-  const peersMeasuredElsewhere = (dimensionId) =>
+  const peersMeasuredElsewhere = (dimensionId, ref) =>
     doc.cells.some(
       (c) =>
         c.tool_id !== "devmap" &&
         c.dimension_id === dimensionId &&
         c.source_type === "reproduced_run" &&
-        c.manifest_ref !== manifestRef
+        c.manifest_ref !== ref
     );
 
   // The peers' own cells may keep figures from elsewhere, so a peer that beat
-  // DevMap in this run is named in DevMap's cell.
-  const aheadInRun = (stage, field, show) => {
-    const measured = competitionManifest.metrics.filter(
+  // DevMap in this same session is named in DevMap's cell.
+  const aheadInRun = (manifest, primaryCorpus, stage, field, show) => {
+    assertSameSession([manifest]);
+    const measured = manifest.metrics.filter(
       (m) => m.corpus === primaryCorpus && m.stage === stage && typeof m[field] === "number"
     );
     const own = measured.find((m) => m.tool === "devmap");
@@ -384,12 +404,16 @@ export function refreshParityMatrixData(currentData, inputs) {
     return measured
       .filter((m) => m.tool !== "devmap" && m[field] < own[field])
       .sort((a, b) => a[field] - b[field])
-      .map((m) => `${competitionManifest.tools[m.tool]?.label ?? m.tool} ${show(m[field])}`);
+      .map((m) => `${manifest.tools[m.tool]?.label ?? m.tool} ${show(m[field])}`);
   };
 
-  for (const { benchKey, toolInfo, toolId } of measuredTools) {
+  const applyToolFromManifest = (manifest, runDirRel, benchKey, toolInfo) => {
+    const toolId = BENCH_KEY_TO_TOOL_ID[benchKey] ?? benchKey;
     const isDevmap = toolId === "devmap";
-    const acc = competitionManifest.accuracy?.[benchKey] ?? competitionManifest.accuracy?.[toolId];
+    const primaryCorpus = manifest.corpora?.[0]?.name ?? "DevCouncil";
+    const primaryFiles = manifest.corpora?.[0]?.files;
+    const manifestRef = `${runDirRel}/summary.json`;
+    const acc = manifest.accuracy?.[benchKey] ?? manifest.accuracy?.[toolId];
     const run = {
       allChecksPassed: Boolean(acc) && acc.defs_total > 0 && acc.defs_passed === acc.defs_total,
       currentSchema: isDevmap ? currentSchema : undefined,
@@ -404,16 +428,16 @@ export function refreshParityMatrixData(currentData, inputs) {
       }
       const notes = [];
       if (isDevmap && ahead.length > 0) notes.push(`ahead of DevMap in this run: ${ahead.join(", ")}`);
-      if (isDevmap && peersMeasuredElsewhere(dimensionId)) {
+      if (isDevmap && peersMeasuredElsewhere(dimensionId, manifestRef)) {
         notes.push("peer figures in this row are from other runs");
       }
       Object.assign(cell, {
         status: "verified",
         summary: [summary, ...notes].join("; "),
         pinned_version: normalizeVersion(toolInfo.version),
-        verified_date: competitionManifest.run_date,
+        verified_date: manifest.run_date,
         source_type: "reproduced_run",
-        source_ref: `${competitionRunDirRel}/REPORT.md`,
+        source_ref: `${runDirRel}/REPORT.md`,
         manifest_ref: manifestRef,
       });
       delete cell.verification_path;
@@ -424,29 +448,29 @@ export function refreshParityMatrixData(currentData, inputs) {
     write(
       "index_build_incremental_time",
       buildTimingSummary(
-        competitionManifest.metrics,
+        manifest.metrics,
         primaryCorpus,
         benchKey,
-        competitionManifest.repeat_count,
+        manifest.repeat_count,
         isDevmap ? `schema ${currentSchema}${filesNote}` : toolInfo.interface ?? ""
       ),
       [
-        ...aheadInRun("cold", "min", (v) => `${v.toFixed(2)} s cold`),
-        ...aheadInRun("edit", "min", (v) => `${v.toFixed(2)} s 1-file edit`),
+        ...aheadInRun(manifest, primaryCorpus, "cold", "min", (v) => `${v.toFixed(2)} s cold`),
+        ...aheadInRun(manifest, primaryCorpus, "edit", "min", (v) => `${v.toFixed(2)} s 1-file edit`),
       ]
     );
     write(
       "query_latency",
       buildQuerySummary(
-        competitionManifest.metrics,
+        manifest.metrics,
         primaryCorpus,
         benchKey,
         isDevmap ? `schema ${currentSchema}, CLI` : toolInfo.interface ?? "CLI"
       ),
-      aheadInRun("query_search", "median", (v) => `${v.toFixed(1)} ms search median`)
+      aheadInRun(manifest, primaryCorpus, "query_search", "median", (v) => `${v.toFixed(1)} ms search median`)
     );
 
-    const cold = competitionManifest.metrics.find(
+    const cold = manifest.metrics.find(
       (m) => m.corpus === primaryCorpus && m.tool === benchKey && m.stage === "cold"
     );
     if (typeof cold?.store_mib === "number") {
@@ -457,7 +481,7 @@ export function refreshParityMatrixData(currentData, inputs) {
         isDevmap
           ? `${size} MiB SQLite store on ${primaryCorpus} (schema ${currentSchema})`
           : `${size} MiB on ${primaryCorpus}`,
-        aheadInRun("cold", "store_mib", (v) => `${Math.round(v)} MiB`)
+        aheadInRun(manifest, primaryCorpus, "cold", "store_mib", (v) => `${Math.round(v)} MiB`)
       );
     }
     if (typeof cold?.peak_rss_mib === "number") {
@@ -472,16 +496,36 @@ export function refreshParityMatrixData(currentData, inputs) {
       write(
         "install_footprint",
         `${packaging}; ${rss} MiB cold peak RSS on ${primaryCorpus}${isDevmap ? ` (schema ${currentSchema})` : ""}`,
-        aheadInRun("cold", "peak_rss_mib", (v) => `${Math.round(v).toLocaleString("en-US")} MiB`)
+        aheadInRun(manifest, primaryCorpus, "cold", "peak_rss_mib", (v) => `${Math.round(v).toLocaleString("en-US")} MiB`)
       );
     }
+  };
+
+  // Update all peer cells first so each peer cites its own session manifest.
+  for (const { manifest, runDirRel } of entries) {
+    for (const [benchKey, toolInfo] of Object.entries(manifest.tools)) {
+      const toolId = BENCH_KEY_TO_TOOL_ID[benchKey] ?? benchKey;
+      if (toolId === "devmap") continue;
+      applyToolFromManifest(manifest, runDirRel, benchKey, toolInfo);
+    }
+  }
+
+  // DevMap comes last, citing one single session manifest without merging across sessions.
+  const devmapEntry = entries.find((e) => e.manifest.tools?.devmap);
+  if (devmapEntry) {
+    applyToolFromManifest(
+      devmapEntry.manifest,
+      devmapEntry.runDirRel,
+      "devmap",
+      devmapEntry.manifest.tools.devmap
+    );
   }
 
   // Both counts are read from the server's own list, not from the run. A reader who
   // sees only the total expects to be served all of them.
   const devmapMcp = findCell("devmap", "mcp_tool_coverage");
   if (devmapMcp) {
-    const devmapTool = competitionManifest.tools.devmap;
+    const devmapTool = devmapEntry?.manifest?.tools?.devmap;
     Object.assign(devmapMcp, {
       status: "verified",
       summary:
@@ -757,221 +801,56 @@ function measureColdPeakRssMib(toolKey, binPath, targetRepoPath) {
 }
 
 /**
- * Runs interleaved `benchmarks/competition_bench.py --mode latency` sessions
- * (counterbalanced, A/A noise-floor calibrated, load-gated, with
- * `--cbm-persistence`) for DevMap and all 5 pinned local_graph peers into a
- * NEW dated directory, then normalizes into canonical v1 `summary.json` and
- * `REPORT.md`.
+ * Writes all canonical v1 artifacts (`binaries.json`, `binaries-after.json`,
+ * `measurements.jsonl`, `provenance.json`, `summary.json`, `REPORT.md`) for a
+ * single isolated benchmark session directory.
  */
-export function runBenchmarkRefresh({
-  repoRoot = REPO_ROOT,
+function writeSessionArtifacts({
+  targetDir,
+  runId,
+  runDate,
+  host,
+  commit,
+  trackedFiles,
+  corpusName,
+  safeCorpusSlug,
+  adjustedRepeat,
+  maxLoad,
   devmapBin,
   peerBins,
-  outDir,
-  repeat = 2,
-  aaRounds = 2,
-  maxLoad = 6.0,
-  runDate,
-  corpusDir = null,
-  corpusName = "DevCouncil",
-  singleSession = false,
+  targetRepoPath,
+  schemas,
+  binBefore,
+  binAfter,
+  measurements,
+  storeSizes,
+  loadGateSummary,
+  title,
 }) {
-  if (fs.existsSync(outDir)) {
-    throw new Error(`Refusing to overwrite existing benchmark directory: ${outDir}`);
-  }
-  fs.mkdirSync(outDir, { recursive: true });
-
-  const commit = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  }).trim();
-
-  // Determine corpus repository path and revision
-  let targetRepoPath = repoRoot;
-  let targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  }).trim();
-  let trackedFiles = execFileSync("git", ["ls-files"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  })
-    .trim()
-    .split("\n")
-    .filter(Boolean).length;
-
-  if (corpusDir) {
-    targetRepoPath = path.resolve(corpusDir);
-    targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: targetRepoPath,
-      encoding: "utf8",
-    }).trim();
-    trackedFiles = execFileSync("git", ["ls-files"], {
-      cwd: targetRepoPath,
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n")
-      .filter(Boolean).length;
-  }
-
-  const peerEntries = Object.entries(peerBins).filter(([, p]) => p && fs.existsSync(p));
-  const sessions = singleSession
-    ? [{ name: "all", peers: peerEntries }]
-    : peerEntries.map(([k, v]) => ({ name: k, peers: [[k, v]] }));
-
-  const safeCorpusSlug = corpusName.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 40);
-  const allBinariesBefore = {};
-  const allBinariesAfter = {};
-  const allMeasurements = [];
-  const allStoreSizes = {};
-  const loadGateSummaries = [];
-
-  for (const session of sessions) {
-    const armCount = 1 + session.peers.length;
-    const sessionRepeat = Math.max(repeat, armCount);
-    const adjustedRepeat =
-      sessionRepeat % armCount === 0
-        ? sessionRepeat
-        : sessionRepeat + (armCount - (sessionRepeat % armCount));
-
-    const benchConfig = {
-      devmap: path.resolve(devmapBin),
-      cbm_persistence: true,
-      repositories: [
-        {
-          name: safeCorpusSlug,
-          path: targetRepoPath,
-          revision: targetRev,
-        },
-      ],
-    };
-    for (const [benchKey, binPath] of session.peers) {
-      benchConfig[benchKey] = path.resolve(binPath);
-    }
-
-    const scratchBase = fs.mkdtempSync(path.join(os.tmpdir(), `parity-${session.name}-`));
-    const sessionDir = path.join(scratchBase, "run");
-    const configPath = path.join(scratchBase, "cfg.json");
-    fs.writeFileSync(configPath, JSON.stringify(benchConfig, null, 2) + "\n", "utf8");
-
-    console.log(
-      `[bench] Running competition_bench.py --mode latency (${session.name}, arms=${armCount}, repeat=${adjustedRepeat}, max-load=${maxLoad})...`
-    );
-    const benchRes = spawnSync(
-      "python3",
-      [
-        path.join(repoRoot, "benchmarks", "competition_bench.py"),
-        "--mode",
-        "latency",
-        "--config",
-        configPath,
-        "--out",
-        sessionDir,
-        "--repeat",
-        String(adjustedRepeat),
-        "--aa-rounds",
-        String(aaRounds),
-        "--max-load",
-        String(maxLoad),
-        "--cbm-persistence",
-      ],
-      {
-        cwd: repoRoot,
-        stdio: "inherit",
-        timeout: 1_800_000,
-      }
-    );
-
-    if (benchRes.status !== 0) {
-      throw new Error(`competition_bench.py (${session.name}) exited with status ${benchRes.status}`);
-    }
-
-    const binBefore = JSON.parse(fs.readFileSync(path.join(sessionDir, "binaries.json"), "utf8"));
-    const binAfter = JSON.parse(fs.readFileSync(path.join(sessionDir, "binaries-after.json"), "utf8"));
-    const latSummary = JSON.parse(fs.readFileSync(path.join(sessionDir, "summary.json"), "utf8"));
-    const meas = fs
-      .readFileSync(path.join(sessionDir, "measurements.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
-
-    Object.assign(allBinariesBefore, binBefore);
-    Object.assign(allBinariesAfter, binAfter);
-    allMeasurements.push(...meas);
-    if (latSummary.store_sizes) {
-      Object.assign(allStoreSizes, latSummary.store_sizes);
-    }
-    if (latSummary.load_gate) {
-      loadGateSummaries.push(latSummary.load_gate);
-    }
-
-    // Measure on-disk store size before cleaning up cloned worktrees
-    for (const toolKey of Object.keys(binBefore)) {
-      const prefix = `${safeCorpusSlug}-${toolKey}`;
-      if (allStoreSizes[prefix]?.total_bytes) continue;
-      const stateDir = path.join(sessionDir, prefix);
-      let bytes = 0;
-      if (toolKey === "devmap") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "repo", ".devmap", "codeintel")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".devcouncil", "codeintel"));
-      } else if (toolKey === "cbm") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "cbm")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".codebase-memory"));
-      } else if (toolKey === "codegraph") {
-        bytes = dirSizeBytes(path.join(stateDir, "repo", ".codegraph"));
-      } else if (toolKey === "graphify") {
-        bytes = dirSizeBytes(path.join(stateDir, "repo", "graphify-out"));
-      } else if (toolKey === "gitnexus") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "gitnexus-home")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".gitnexus"));
-      } else if (toolKey === "gortex") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "gortex")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".gortex")) +
-          dirSizeBytes(path.join(os.homedir(), ".gortex", "cache"));
-      }
-      if (bytes > 0) {
-        allStoreSizes[prefix] = { total_bytes: bytes };
-      }
-    }
-
-    // Clean up temporary benchmark session directory
-    fs.rmSync(scratchBase, { recursive: true, force: true });
-  }
-
-  // Stop gortex daemon if it was started during benchmarking
-  const gortexBin = peerBins.gortex;
-  if (gortexBin && fs.existsSync(gortexBin)) {
-    spawnSync(gortexBin, ["daemon", "stop"], { stdio: "ignore", timeout: 10_000 });
-  }
-
-  // Verify no binary changed during run
-  for (const key of Object.keys(allBinariesBefore)) {
-    if (allBinariesBefore[key]?.sha256 !== allBinariesAfter[key]?.sha256) {
-      throw new Error(`Binary "${key}" changed SHA-256 during benchmark run`);
+  // Verify no binary changed during this session
+  for (const key of Object.keys(binBefore)) {
+    if (binBefore[key]?.sha256 !== binAfter[key]?.sha256) {
+      throw new Error(`Binary "${key}" changed SHA-256 during benchmark run (${runId})`);
     }
   }
 
-  fs.writeFileSync(path.join(outDir, "binaries.json"), JSON.stringify(allBinariesBefore, null, 2) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "binaries-after.json"), JSON.stringify(allBinariesAfter, null, 2) + "\n", "utf8");
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(path.join(targetDir, "binaries.json"), JSON.stringify(binBefore, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(targetDir, "binaries-after.json"), JSON.stringify(binAfter, null, 2) + "\n", "utf8");
   fs.writeFileSync(
-    path.join(outDir, "measurements.jsonl"),
-    allMeasurements.map((m) => JSON.stringify(m)).join("\n") + "\n",
+    path.join(targetDir, "measurements.jsonl"),
+    measurements.map((m) => JSON.stringify(m)).join("\n") + "\n",
     "utf8"
   );
   fs.writeFileSync(
-    path.join(outDir, "provenance.json"),
+    path.join(targetDir, "provenance.json"),
     JSON.stringify(
       {
         run_date: runDate,
-        host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
-        binaries_before: allBinariesBefore,
-        binaries_after: allBinariesAfter,
+        session_id: runId,
+        host,
+        binaries_before: binBefore,
+        binaries_after: binAfter,
       },
       null,
       2
@@ -979,12 +858,11 @@ export function runBenchmarkRefresh({
     "utf8"
   );
 
-  const schemas = readSchemaVersions(repoRoot);
   const tools = {};
   const metrics = [];
   const accuracy = {};
 
-  for (const [toolKey, binInfo] of Object.entries(allBinariesBefore)) {
+  for (const [toolKey, binInfo] of Object.entries(binBefore)) {
     const toolId = BENCH_KEY_TO_TOOL_ID[toolKey] ?? toolKey;
     const peerSpec = PINNED_PEERS[toolId];
     const label =
@@ -1008,7 +886,7 @@ export function runBenchmarkRefresh({
     };
 
     const prefix = `${safeCorpusSlug}-${toolKey}`;
-    const toolRecords = allMeasurements.filter(
+    const toolRecords = measurements.filter(
       (r) => typeof r.label === "string" && r.label.startsWith(`${prefix}-`) && !r.label.includes("-aa_")
     );
     const collectSec = (suffix) =>
@@ -1025,7 +903,7 @@ export function runBenchmarkRefresh({
     const restoreVals = collectSec("restore");
     const searchVals = collectMs((l) => l === `${prefix}-check-edit` || l === `${prefix}-check-restore`);
 
-    const storeBytes = allStoreSizes[prefix]?.total_bytes ?? 0;
+    const storeBytes = storeSizes[prefix]?.total_bytes ?? 0;
     const storeMib = storeBytes > 0 ? Number((storeBytes / (1024 * 1024)).toFixed(1)) : null;
     const binPathForRss = toolKey === "devmap" ? devmapBin : peerBins[toolKey];
     const peakRssMib = binPathForRss ? measureColdPeakRssMib(toolKey, binPathForRss, targetRepoPath) : null;
@@ -1083,19 +961,18 @@ export function runBenchmarkRefresh({
     };
   }
 
-  const allPassed = loadGateSummaries.every((g) => g.passed !== false);
-  const observedLoads = allMeasurements
+  const observedLoads = measurements
     .map((m) => (Array.isArray(m.loadavg) && typeof m.loadavg[0] === "number" ? m.loadavg[0] : null))
     .filter((v) => v !== null);
   const minLoad = observedLoads.length > 0 ? Math.min(...observedLoads) : null;
   const maxObservedLoad = observedLoads.length > 0 ? Math.max(...observedLoads) : null;
-  const runId = path.basename(outDir);
+
   const manifest = buildCanonicalManifest({
     runId,
     runDate,
-    title: `DevMap ${normalizeVersion(allBinariesBefore.devmap?.version ?? "0.2.5")} (schema ${schemas.devmapStoreCurrent}) vs pinned local_graph peers`,
-    host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
-    repeatCount: repeat,
+    title,
+    host,
+    repeatCount: adjustedRepeat,
     interleaved: true,
     primaryStatistic: "min",
     rawPaths: ["summary.json", "provenance.json", "binaries.json", "binaries-after.json", "measurements.jsonl"],
@@ -1105,21 +982,331 @@ export function runBenchmarkRefresh({
     accuracy,
     loadGate: {
       max_load: maxLoad,
-      passed: allPassed,
+      passed: loadGateSummary?.passed !== false,
       min_load: minLoad,
       max_observed_load: maxObservedLoad,
-      sessions: loadGateSummaries.length,
+      sessions: 1,
     },
   });
 
-  fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "REPORT.md"), renderCompetitionReport(manifest), "utf8");
+  fs.writeFileSync(path.join(targetDir, "summary.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(targetDir, "REPORT.md"), renderCompetitionReport(manifest), "utf8");
   return manifest;
 }
 
 /**
- * Applies a competition run directory to docs/parity/devmap.json and
- * regenerates docs/parity/devmap.md and docs/devmap/comparison.md.
+ * Runs interleaved `benchmarks/competition_bench.py --mode latency` sessions
+ * (counterbalanced, A/A noise-floor calibrated, load-gated, with
+ * `--cbm-persistence`) for DevMap and all 5 pinned local_graph peers into a
+ * NEW dated directory. In pairwise mode (default), each pair is written to its
+ * own subdirectory with a unique `session_id` and canonical v1 `summary.json`
+ * + `REPORT.md`, never merging measurements across sessions.
+ */
+export function runBenchmarkRefresh({
+  repoRoot = REPO_ROOT,
+  devmapBin,
+  peerBins,
+  outDir,
+  repeat = 2,
+  aaRounds = 2,
+  maxLoad = 6.0,
+  runDate,
+  corpusDir = null,
+  corpusName = "DevCouncil",
+  singleSession = false,
+}) {
+  if (fs.existsSync(outDir)) {
+    throw new Error(`Refusing to overwrite existing benchmark directory: ${outDir}`);
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const commit = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  }).trim();
+
+  // Determine corpus repository path and revision
+  let targetRepoPath = repoRoot;
+  let targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  }).trim();
+  let trackedFiles = execFileSync("git", ["ls-files"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  })
+    .trim()
+    .split("\n")
+    .filter(Boolean).length;
+
+  if (corpusDir) {
+    targetRepoPath = path.resolve(corpusDir);
+    targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: targetRepoPath,
+      encoding: "utf8",
+    }).trim();
+    trackedFiles = execFileSync("git", ["ls-files"], {
+      cwd: targetRepoPath,
+      encoding: "utf8",
+    })
+      .trim()
+      .split("\n")
+      .filter(Boolean).length;
+  }
+
+  const peerEntries = Object.entries(peerBins).filter(([, p]) => p && fs.existsSync(p));
+  if (peerEntries.length === 0) {
+    throw new Error("No installed peer binaries found for benchmark refresh");
+  }
+  const sessions = singleSession
+    ? [{ name: "all", peers: peerEntries }]
+    : peerEntries.map(([k, v]) => ({ name: k, peers: [[k, v]] }));
+
+  const safeCorpusSlug = corpusName.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 40);
+  const host = `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`;
+  const schemas = readSchemaVersions(repoRoot);
+  const parentRunId = path.basename(outDir);
+  const emittedSessions = [];
+
+  for (const session of sessions) {
+    const armCount = 1 + session.peers.length;
+    const sessionRepeat = Math.max(2, repeat, armCount);
+    const adjustedRepeat =
+      sessionRepeat % armCount === 0
+        ? sessionRepeat
+        : sessionRepeat + (armCount - (sessionRepeat % armCount));
+
+    const benchConfig = {
+      devmap: path.resolve(devmapBin),
+      cbm_persistence: true,
+      repositories: [
+        {
+          name: safeCorpusSlug,
+          path: targetRepoPath,
+          revision: targetRev,
+        },
+      ],
+    };
+    for (const [benchKey, binPath] of session.peers) {
+      benchConfig[benchKey] = path.resolve(binPath);
+    }
+
+    const scratchBase = fs.mkdtempSync(path.join(os.tmpdir(), `parity-${session.name}-`));
+    const sessionDir = path.join(scratchBase, "run");
+    const configPath = path.join(scratchBase, "cfg.json");
+    fs.writeFileSync(configPath, JSON.stringify(benchConfig, null, 2) + "\n", "utf8");
+
+    try {
+      console.log(
+        `[bench] Running competition_bench.py --mode latency (${session.name}, arms=${armCount}, repeat=${adjustedRepeat}, max-load=${maxLoad})...`
+      );
+      const benchRes = spawnSync(
+        "python3",
+        [
+          path.join(repoRoot, "benchmarks", "competition_bench.py"),
+          "--mode",
+          "latency",
+          "--config",
+          configPath,
+          "--out",
+          sessionDir,
+          "--repeat",
+          String(adjustedRepeat),
+          "--aa-rounds",
+          String(aaRounds),
+          "--max-load",
+          String(maxLoad),
+          "--cbm-persistence",
+        ],
+        {
+          cwd: repoRoot,
+          stdio: "inherit",
+          timeout: 1_800_000,
+        }
+      );
+
+      if (benchRes.status !== 0) {
+        throw new Error(`competition_bench.py (${session.name}) exited with status ${benchRes.status}`);
+      }
+
+      const binBefore = JSON.parse(fs.readFileSync(path.join(sessionDir, "binaries.json"), "utf8"));
+      const binAfter = JSON.parse(fs.readFileSync(path.join(sessionDir, "binaries-after.json"), "utf8"));
+      const latSummary = JSON.parse(fs.readFileSync(path.join(sessionDir, "summary.json"), "utf8"));
+      const meas = fs
+        .readFileSync(path.join(sessionDir, "measurements.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+
+      const sessionStoreSizes = latSummary.store_sizes ? { ...latSummary.store_sizes } : {};
+
+      // Measure on-disk store size before cleaning up cloned worktrees
+      for (const toolKey of Object.keys(binBefore)) {
+        const prefix = `${safeCorpusSlug}-${toolKey}`;
+        if (sessionStoreSizes[prefix]?.total_bytes) continue;
+        const stateDir = path.join(sessionDir, prefix);
+        let bytes = 0;
+        if (toolKey === "devmap") {
+          bytes =
+            dirSizeBytes(path.join(stateDir, "repo", ".devmap", "codeintel")) +
+            dirSizeBytes(path.join(stateDir, "repo", ".devcouncil", "codeintel"));
+        } else if (toolKey === "cbm") {
+          bytes =
+            dirSizeBytes(path.join(stateDir, "cbm")) +
+            dirSizeBytes(path.join(stateDir, "repo", ".codebase-memory"));
+        } else if (toolKey === "codegraph") {
+          bytes = dirSizeBytes(path.join(stateDir, "repo", ".codegraph"));
+        } else if (toolKey === "graphify") {
+          bytes = dirSizeBytes(path.join(stateDir, "repo", "graphify-out"));
+        } else if (toolKey === "gitnexus") {
+          bytes =
+            dirSizeBytes(path.join(stateDir, "gitnexus-home")) +
+            dirSizeBytes(path.join(stateDir, "repo", ".gitnexus"));
+        } else if (toolKey === "gortex") {
+          bytes =
+            dirSizeBytes(path.join(stateDir, "gortex")) +
+            dirSizeBytes(path.join(stateDir, "repo", ".gortex")) +
+            dirSizeBytes(path.join(os.homedir(), ".gortex", "cache"));
+        }
+        if (bytes > 0) {
+          sessionStoreSizes[prefix] = { total_bytes: bytes };
+        }
+      }
+
+      const subName = `devmap-vs-${session.name}`;
+      const targetDir = singleSession ? outDir : path.join(outDir, subName);
+      const sessionRunId = singleSession ? parentRunId : `${parentRunId}/${subName}`;
+      const peerToolId = BENCH_KEY_TO_TOOL_ID[session.name] ?? session.name;
+      const peerLabel = PINNED_PEERS[peerToolId]?.label ?? session.name;
+      const devmapVersion = normalizeVersion(binBefore.devmap?.version ?? "0.2.5");
+      const title = singleSession
+        ? `DevMap ${devmapVersion} (schema ${schemas.devmapStoreCurrent}) vs pinned local_graph peers`
+        : `DevMap ${devmapVersion} (schema ${schemas.devmapStoreCurrent}) vs ${peerLabel} (pairwise)`;
+
+      const manifest = writeSessionArtifacts({
+        targetDir,
+        runId: sessionRunId,
+        runDate,
+        host,
+        commit,
+        trackedFiles,
+        corpusName,
+        safeCorpusSlug,
+        adjustedRepeat,
+        maxLoad,
+        devmapBin,
+        peerBins,
+        targetRepoPath,
+        schemas,
+        binBefore,
+        binAfter,
+        measurements: meas,
+        storeSizes: sessionStoreSizes,
+        loadGateSummary: latSummary.load_gate,
+        title,
+      });
+
+      emittedSessions.push({
+        name: session.name,
+        dir: targetDir,
+        runId: sessionRunId,
+        manifest,
+      });
+    } finally {
+      // Clean up temporary benchmark session directory
+      fs.rmSync(scratchBase, { recursive: true, force: true });
+    }
+  }
+
+  // Stop gortex daemon if it was started during benchmarking
+  const gortexBin = peerBins.gortex;
+  if (gortexBin && fs.existsSync(gortexBin)) {
+    spawnSync(gortexBin, ["daemon", "stop"], { stdio: "ignore", timeout: 10_000 });
+  }
+
+  if (singleSession) {
+    return emittedSessions[0].manifest;
+  }
+
+  // Write a parent index REPORT.md linking to each isolated pairwise session without pooling metrics.
+  const indexLines = [
+    `# DevMap Pairwise Parity Refresh (\`${parentRunId}\`)`,
+    "",
+    `- **Date:** ${runDate}`,
+    `- **Host:** ${host}`,
+    `- **Session isolation:** Each peer ran in its own pairwise \`competition_bench.py --mode latency\` session with its own \`session_id\` and balanced \`n >= 2\` repeats. Do not compare cells across pairwise sessions.`,
+    "",
+    "| Pair | Session ID | Artifacts |",
+    "|---|---|---|",
+    ...emittedSessions.map((s) => {
+      const sub = path.basename(s.dir);
+      return `| \`${sub}\` | \`${s.manifest.session_id}\` | [REPORT.md](${sub}/REPORT.md) · [summary.json](${sub}/summary.json) |`;
+    }),
+    "",
+  ];
+  fs.writeFileSync(path.join(outDir, "REPORT.md"), indexLines.join("\n"), "utf8");
+  return {
+    mode: "pairwise",
+    outDir,
+    sessions: emittedSessions,
+  };
+}
+
+/**
+ * Discovers one or more canonical v1 manifests under `absRunDir`:
+ * - If `absRunDir/summary.json` exists, loads and validates that single manifest.
+ * - Otherwise, discovers per-pair subdirectories (`<pair>/summary.json`) without
+ *   merging rows across sessions, verifying every manifest has a unique `session_id`.
+ *
+ * @param {string} absRunDir
+ * @param {string} [repoRoot]
+ * @returns {Array<{ dir: string, runDirRel: string, manifest: Record<string, any> }>}
+ */
+export function discoverParityRunManifests(absRunDir, repoRoot = REPO_ROOT) {
+  const directSummary = path.join(absRunDir, "summary.json");
+  if (fs.existsSync(directSummary)) {
+    const runDirRel = path.relative(repoRoot, absRunDir).split(path.sep).join("/");
+    const manifest = JSON.parse(fs.readFileSync(directSummary, "utf8"));
+    validateManifest(manifest, runDirRel);
+    assertSameSession([manifest]);
+    return [{ dir: absRunDir, runDirRel, manifest }];
+  }
+
+  const subEntries = fs
+    .readdirSync(absRunDir, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const discovered = [];
+  const seenSessions = new Set();
+  for (const sub of subEntries) {
+    const pairDir = path.join(absRunDir, sub.name);
+    const summaryPath = path.join(pairDir, "summary.json");
+    if (!fs.existsSync(summaryPath)) continue;
+    const runDirRel = path.relative(repoRoot, pairDir).split(path.sep).join("/");
+    const manifest = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+    validateManifest(manifest, runDirRel);
+    assertSameSession([manifest]);
+    if (seenSessions.has(manifest.session_id)) {
+      throw new Error(
+        `Duplicate session_id "${manifest.session_id}" across pairwise manifests under ${absRunDir}`
+      );
+    }
+    seenSessions.add(manifest.session_id);
+    discovered.push({ dir: pairDir, runDirRel, manifest });
+  }
+
+  if (discovered.length === 0) {
+    throw new Error(`No summary.json found in ${absRunDir} or its subdirectories`);
+  }
+  return discovered;
+}
+
+/**
+ * Applies a competition run directory (either a single-session run or a parent
+ * directory of per-pair manifests) to docs/parity/devmap.json and regenerates
+ * docs/parity/devmap.md and docs/devmap/comparison.md.
  */
 export function applyParityRefresh({
   repoRoot = REPO_ROOT,
@@ -1128,9 +1315,7 @@ export function applyParityRefresh({
   dryRun = false,
 }) {
   const absRunDir = path.resolve(repoRoot, runDir);
-  const runDirRel = path.relative(repoRoot, absRunDir).split(path.sep).join("/");
-  const competitionManifest = JSON.parse(fs.readFileSync(path.join(absRunDir, "summary.json"), "utf8"));
-  validateManifest(competitionManifest, runDirRel);
+  const manifestEntries = discoverParityRunManifests(absRunDir, repoRoot);
 
   const schemas = readSchemaVersions(repoRoot);
   const mcpToolCount = countMcpTools(repoRoot);
@@ -1138,13 +1323,12 @@ export function applyParityRefresh({
 
   const dataPath = path.join(repoRoot, "docs", "parity", "devmap.json");
   const currentData = JSON.parse(fs.readFileSync(dataPath, "utf8"));
-  const effectiveDate = updatedDate ?? competitionManifest.run_date;
+  const effectiveDate = updatedDate ?? manifestEntries[0].manifest.run_date;
 
   /** @type {Record<string, any>[]} */
   const kept = [];
   const updatedData = refreshParityMatrixData(currentData, {
-    competitionManifest,
-    competitionRunDirRel: runDirRel,
+    competitionManifests: manifestEntries.map(({ manifest, runDirRel }) => ({ manifest, runDirRel })),
     schemas,
     mcpToolCount,
     mcpCoreToolCount,

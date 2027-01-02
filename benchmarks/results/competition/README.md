@@ -3,7 +3,7 @@
 <!-- BEGIN GENERATED: competition-index -->
 ### Structured competition runs (auto-indexed from `summary.json`)
 
-Each row is a separate benchmark session. **Do not compare cells across sessions or across different corpus sets.**
+Each row is a separate benchmark session. **Do not compare cells across sessions or across different corpus sets.** Pairwise runs compare DevMap only against the paired peer in that session.
 
 | Run | Date | Corpora | Statistic | Tools | Artifacts |
 |---|---|---:|---|---|---|
