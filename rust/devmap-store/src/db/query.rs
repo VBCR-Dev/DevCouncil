@@ -4004,6 +4004,10 @@ impl Store {
     /// Ordering is unchanged. The old query sorted by `is_exempt` first, so
     /// filtering on it makes that key constant and leaves the surviving rows in
     /// exactly the order they already had.
+    ///
+    /// The ranking is stated twice on purpose: inside, where `LIMIT` picks the
+    /// page, and outside, because SQL does not promise that a join keeps the
+    /// order of the subquery it reads. The outer sort sees at most `limit` rows.
     fn dead_symbols_page_in(
         snapshot: &Connection,
         gen: u32,
@@ -4029,7 +4033,8 @@ impl Store {
         sql.push_str(
             " ORDER BY d.confidence DESC, p.path, d.symbol_name, d.ordinal LIMIT ?
              ) sub
-             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal
+             ORDER BY d.confidence DESC, sub.file_path, d.symbol_name, d.ordinal",
         );
         params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = snapshot.prepare(&sql)?;
@@ -4162,7 +4167,8 @@ impl Store {
                  ORDER BY d.confidence DESC, d.symbol_name, d.ordinal
                  LIMIT ?3
              ) sub
-             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal
+             ORDER BY d.confidence DESC, d.symbol_name, d.ordinal",
         )?;
         let rows = stmt.query_map(params![gen, path, limit as i64], |row| {
             let reach: Option<String> = row.get(8)?;

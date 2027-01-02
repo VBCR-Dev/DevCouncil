@@ -996,7 +996,8 @@ fn dead_reports_partial_indexes_query_plans_and_json_parity() {
                  ORDER BY d.confidence DESC, p.path, d.symbol_name, d.ordinal
                  LIMIT 50
              ) sub
-             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal
+             ORDER BY d.confidence DESC, sub.file_path, d.symbol_name, d.ordinal",
         );
         let uses_non_exempt_partial_covering = |plan: &[String]| {
             plan.iter().any(|step| {
@@ -1038,7 +1039,8 @@ fn dead_reports_partial_indexes_query_plans_and_json_parity() {
                  ORDER BY d.confidence DESC, d.symbol_name, d.ordinal
                  LIMIT 20
              ) sub
-             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal
+             ORDER BY d.confidence DESC, d.symbol_name, d.ordinal",
         );
         assert!(
             file_plan
@@ -1046,11 +1048,30 @@ fn dead_reports_partial_indexes_query_plans_and_json_parity() {
                 .any(|step| step.contains(devmap_store::DEAD_REPORTS_NON_EXEMPT_FILE_INDEX)),
             "dead_symbols_for_file must use idx_dead_reports_non_exempt_file: {file_plan:#?}"
         );
+        // The ranking that `LIMIT` cuts must come straight from the index. The
+        // outer `ORDER BY` is a second, separate sort of at most `LIMIT` rows.
+        let file_rank_plan = explain(
+            "SELECT d.list_id, d.ordinal, p.path AS file_path
+             FROM dead_lists l
+             JOIN paths p ON p.path = 'jobs/run.py'
+             JOIN dead_reports d ON d.list_id = l.list_id AND d.file_id = p.id
+             WHERE l.generation_id = 1 AND d.is_exempt = 0
+             ORDER BY d.confidence DESC, d.symbol_name, d.ordinal
+             LIMIT 20",
+        );
         assert!(
-            !file_plan
+            !file_rank_plan
                 .iter()
                 .any(|step| step.contains("USE TEMP B-TREE FOR ORDER BY")),
-            "dead_symbols_for_file must not require a temp B-tree for ORDER BY: {file_plan:#?}"
+            "dead_symbols_for_file must rank without a temp B-tree: {file_rank_plan:#?}"
+        );
+        assert!(
+            file_plan
+                .iter()
+                .filter(|step| step.contains("USE TEMP B-TREE FOR ORDER BY"))
+                .count()
+                <= 1,
+            "dead_symbols_for_file may sort only its bounded outer page: {file_plan:#?}"
         );
 
         let excluded_plan = explain(
@@ -1106,6 +1127,23 @@ fn dead_reports_partial_indexes_query_plans_and_json_parity() {
     };
 
     let indexed_store = Store::open_read_only(&db_path).unwrap();
+    for rows in [
+        indexed_store.dead_page(50).unwrap().unwrap().rows,
+        indexed_store
+            .dead_symbols_for_file("jobs/run.py", 20)
+            .unwrap(),
+    ] {
+        assert!(
+            rows.windows(2).all(|pair| {
+                let key = |row: &devmap_analyze::DeadSymbolReport| {
+                    (row.file_path.clone(), row.symbol_name.clone())
+                };
+                pair[0].confidence > pair[1].confidence
+                    || (pair[0].confidence == pair[1].confidence && key(&pair[0]) <= key(&pair[1]))
+            }),
+            "dead rows must come back ranked: {rows:#?}"
+        );
+    }
     let indexed = capture(&indexed_store);
     drop(indexed_store);
 

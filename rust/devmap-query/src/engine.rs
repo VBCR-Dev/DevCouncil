@@ -7212,25 +7212,7 @@ path, or `file::symbol` for both `from` and `to`"
         })
     }
 
-    /// Test files reaching the pack's implementation hits, nearest first.
-    ///
-    /// The same inbound walk as [`Self::affected_tests`], seeded with the
-    /// implementation hits' qualified names (at most [`MAX_NEIGHBOR_TARGETS`],
-    /// best-ranked first). A reached symbol is a test when its file is a test
-    /// path — `affected_tests`' rule — *or* a test runner invokes it, so a
-    /// `#[test] fn` beside the code it tests is found too. Tests that are
-    /// already hits are dropped *before* budgeting, so the counters describe
-    /// the list as returned.
-    ///
-    /// Returns the walk's coverage gap separately from the list's own
-    /// `walk_incomplete`. It belongs to the pack — the hits' `called_by` share
-    /// it — and folded into the list it buried the one clause about *this*
-    /// walk — where it stopped.
-    ///
-    /// Under a `scope`, a reached test file outside it is left out and
-    /// counted: the third value is how many distinct such files there were.
-    /// The walk itself is not scoped — a test in scope that reaches a hit
-    /// through code outside it is still found.
+    /// The symbols a test runner invokes in any file the hits can live in.
     fn scoped_test_symbols_for_hits(
         &self,
         generation: u32,
@@ -7251,6 +7233,8 @@ path, or `file::symbol` for both `from` and `to`"
             .test_entry_symbols_for_paths_in_generation(generation, &paths)?)
     }
 
+    /// The hits that are implementation rather than test, best-ranked first and
+    /// at most [`MAX_NEIGHBOR_TARGETS`]: the seeds of the inbound test walk.
     fn evidence_impl_targets(
         items: &[SymbolHit],
         qualified: &[String],
@@ -7266,6 +7250,25 @@ path, or `file::symbol` for both `from` and `to`"
         targets
     }
 
+    /// Test files reaching the pack's implementation hits, nearest first.
+    ///
+    /// The same inbound walk as [`Self::affected_tests`], seeded with the
+    /// implementation hits' qualified names (at most [`MAX_NEIGHBOR_TARGETS`],
+    /// best-ranked first). A reached symbol is a test when its file is a test
+    /// path — `affected_tests`' rule — *or* a test runner invokes it, so a
+    /// `#[test] fn` beside the code it tests is found too. Tests that are
+    /// already hits are dropped *before* budgeting, so the counters describe
+    /// the list as returned.
+    ///
+    /// Returns the walk's coverage gap separately from the list's own
+    /// `walk_incomplete`. It belongs to the pack — the hits' `called_by` share
+    /// it — and folded into the list it buried the one clause about *this*
+    /// walk — where it stopped.
+    ///
+    /// Under a `scope`, a reached test file outside it is left out and
+    /// counted: the third value is how many distinct such files there were.
+    /// The walk itself is not scoped — a test in scope that reaches a hit
+    /// through code outside it is still found.
     #[allow(clippy::too_many_arguments)]
     fn evidence_related_tests(
         &self,
