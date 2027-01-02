@@ -37,6 +37,7 @@ import {
   workflowFiles,
   workflowsMissingPermissions,
 } from "./check-workflows.mjs";
+import { judge as judgeConsumerCompat, parseArgs as parseConsumerCompatArgs, passedTests as passedConsumerCompatTests } from "./run-consumer-compat.mjs";
 
 describe("check:workflows", () => {
   it("finds the repository's workflow files", () => {
@@ -1478,5 +1479,201 @@ describe("pr-gate-post.yml progress and settle jobs", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("consumer-compat.yml fail-closed contract", () => {
+  const workflowPath = fileURLToPath(new URL("../.github/workflows/consumer-compat.yml", import.meta.url));
+  const runnerScript = fileURLToPath(new URL("./run-consumer-compat.mjs", import.meta.url));
+  const text = readFileSync(workflowPath, "utf8");
+  const code = text.replace(/^\s*#.*\n/gm, "");
+
+  const STALE_PINS = {
+    GITPULSE_REF: "20ffb14836eba08b2986c86a355992afbdccdcfb",
+    JARVIS_REF: "8179a0d97299af9871ce50d3dcc794cf9b893480",
+    MANVI_REF: "f13549ef90d089d9c333ba54a99f6162f90e8cfb",
+  };
+
+  const REQUIRED_ENTRYPOINTS = {
+    gitpulse: {
+      runner: "cargo",
+      tests: ["engine::dcgrep::tests::live_dcgrep_contract_entrypoint"],
+    },
+    jarvis: {
+      runner: "cargo",
+      tests: ["transport::tests::live_backend_handshake_entrypoint"],
+    },
+    manvi: {
+      runner: "go",
+      tests: [
+        "TestLiveCompatEntrypointDevmap",
+        "TestLiveCompatEntrypointDCVerify",
+        "TestLiveCompatEntrypointDCStore",
+        "TestLiveCompatEntrypointDCGrep",
+      ],
+    },
+  };
+
+  const consumerRunSteps = (consumer) => {
+    const steps = code.split(/^ {6}- name: /m).slice(1);
+    return steps.filter((step) => step.includes(`if: matrix.consumer == '${consumer}'`) && /^ {8}run:/m.test(step));
+  };
+
+  it("pins all three consumer refs to full 40-char SHAs past the pre-entrypoint commits", () => {
+    for (const [key, staleSha] of Object.entries(STALE_PINS)) {
+      const match = code.match(new RegExp(`^ {2}${key}:\\s*([0-9a-f]{40})\\s*$`, "m"));
+      assert.ok(match, `${key} must be pinned to a full 40-char lowercase commit SHA`);
+      assert.notEqual(match[1], staleSha, `${key} must not remain pinned to pre-entrypoint commit ${staleSha}`);
+    }
+  });
+
+  it("wraps all three consumer test commands in scripts/run-consumer-compat.mjs with all six required entrypoints", () => {
+    for (const [consumer, expected] of Object.entries(REQUIRED_ENTRYPOINTS)) {
+      const steps = consumerRunSteps(consumer);
+      const compatStep = steps.find((step) => step.includes("scripts/run-consumer-compat.mjs"));
+      assert.ok(compatStep, `${consumer} job must invoke scripts/run-consumer-compat.mjs`);
+      assert.match(
+        compatStep,
+        new RegExp(`--runner\\s+${expected.runner}\\b`),
+        `${consumer} must pass --runner ${expected.runner}`,
+      );
+      for (const testName of expected.tests) {
+        assert.match(
+          compatStep,
+          new RegExp(`--require\\s+${testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`),
+          `${consumer} must require ${testName}`,
+        );
+      }
+    }
+  });
+
+  it("does not mask Manvi compatibility entrypoints with legacy TestLiveDevmapBuildManifestStatusAndStackedSeed", () => {
+    const manviSteps = consumerRunSteps("manvi");
+    assert.ok(manviSteps.length > 0, "manvi job has run steps");
+    for (const step of manviSteps) {
+      assert.doesNotMatch(
+        step,
+        /TestLiveDevmapBuildManifestStatusAndStackedSeed/,
+        "manvi step must not include legacy TestLiveDevmapBuildManifestStatusAndStackedSeed in -run",
+      );
+    }
+  });
+
+  it("fail-closed runner rejects zero-match cargo test output, ignored tests, and missing Go entrypoints", () => {
+    // Simulated cargo test with 0 tests matched (e.g. stale pin or renamed test)
+    const zeroCargo = judgeConsumerCompat({
+      runner: "cargo",
+      required: ["engine::dcgrep::tests::live_dcgrep_contract_entrypoint"],
+      status: 0,
+      output: "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 120 filtered out; finished in 0.00s\n",
+    });
+    assert.equal(zeroCargo.code, 1);
+    assert.deepEqual(zeroCargo.missing, ["engine::dcgrep::tests::live_dcgrep_contract_entrypoint"]);
+
+    // Simulated cargo test where required entrypoint is ignored rather than ok
+    const ignoredCargo = judgeConsumerCompat({
+      runner: "cargo",
+      required: ["transport::tests::live_backend_handshake_entrypoint"],
+      status: 0,
+      output: "running 1 test\ntest transport::tests::live_backend_handshake_entrypoint ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored\n",
+    });
+    assert.equal(ignoredCargo.code, 1);
+    assert.deepEqual(ignoredCargo.missing, ["transport::tests::live_backend_handshake_entrypoint"]);
+
+    // Simulated cargo test where required entrypoint passes
+    const okCargo = judgeConsumerCompat({
+      runner: "cargo",
+      required: ["engine::dcgrep::tests::live_dcgrep_contract_entrypoint"],
+      status: 0,
+      output: "running 1 test\ntest engine::dcgrep::tests::live_dcgrep_contract_entrypoint ... ok\n\ntest result: ok. 1 passed; 0 failed\n",
+    });
+    assert.equal(okCargo.code, 0);
+
+    // Simulated go test where only legacy test ran (zero TestLiveCompatEntrypoint* matches)
+    const manviRequired = REQUIRED_ENTRYPOINTS.manvi.tests;
+    const legacyOnlyGo = judgeConsumerCompat({
+      runner: "go",
+      required: manviRequired,
+      status: 0,
+      output: "=== RUN   TestLiveDevmapBuildManifestStatusAndStackedSeed\n--- PASS: TestLiveDevmapBuildManifestStatusAndStackedSeed (0.42s)\nPASS\nok  \tgithub.com/bharathvbcr/Manvi/manvi/devcouncil\t0.45s\n",
+    });
+    assert.equal(legacyOnlyGo.code, 1);
+    assert.deepEqual(legacyOnlyGo.missing, manviRequired);
+
+    // Simulated go test missing one of the four required tests (or skipping it)
+    const partialGo = judgeConsumerCompat({
+      runner: "go",
+      required: manviRequired,
+      status: 0,
+      output: [
+        "--- PASS: TestLiveCompatEntrypointDevmap (0.11s)",
+        "--- PASS: TestLiveCompatEntrypointDCVerify (0.08s)",
+        "--- SKIP: TestLiveCompatEntrypointDCStore (0.00s)",
+        "--- PASS: TestLiveCompatEntrypointDCGrep (0.05s)",
+        "PASS",
+      ].join("\n"),
+    });
+    assert.equal(partialGo.code, 1);
+    assert.deepEqual(partialGo.missing, ["TestLiveCompatEntrypointDCStore"]);
+
+    // Simulated go test where all four required entrypoints pass
+    const okGo = judgeConsumerCompat({
+      runner: "go",
+      required: manviRequired,
+      status: 0,
+      output: [
+        "--- PASS: TestLiveCompatEntrypointDevmap (0.11s)",
+        "--- PASS: TestLiveCompatEntrypointDCVerify (0.08s)",
+        "--- PASS: TestLiveCompatEntrypointDCStore (0.09s)",
+        "--- PASS: TestLiveCompatEntrypointDCGrep (0.05s)",
+        "PASS",
+      ].join("\n"),
+    });
+    assert.equal(okGo.code, 0);
+    assert.deepEqual(passedConsumerCompatTests("go", "--- PASS: TestLiveCompatEntrypointDevmap (0.11s)\n"), new Set(["TestLiveCompatEntrypointDevmap"]));
+    assert.ok("error" in parseConsumerCompatArgs(["--runner", "cargo"]));
+  });
+
+  it("run-consumer-compat.mjs CLI exits non-zero on zero-match child output and 0 when all required tests pass", () => {
+    const runCli = (args, output) =>
+      spawnSync(
+        process.execPath,
+        [runnerScript, ...args, "--", process.execPath, "-e", `process.stdout.write(${JSON.stringify(output)})`],
+        { encoding: "utf8" },
+      );
+
+    const zeroCargo = runCli(
+      ["--runner", "cargo", "--require", "engine::dcgrep::tests::live_dcgrep_contract_entrypoint"],
+      "running 0 tests\ntest result: ok. 0 passed; 0 failed\n",
+    );
+    assert.equal(zeroCargo.status, 1, zeroCargo.stdout + zeroCargo.stderr);
+    assert.match(zeroCargo.stderr, /live_dcgrep_contract_entrypoint/);
+
+    const missingGo = runCli(
+      [
+        "--runner",
+        "go",
+        "--require",
+        "TestLiveCompatEntrypointDevmap",
+        "--require",
+        "TestLiveCompatEntrypointDCGrep",
+      ],
+      "--- PASS: TestLiveCompatEntrypointDevmap (0.10s)\nPASS\n",
+    );
+    assert.equal(missingGo.status, 1, missingGo.stdout + missingGo.stderr);
+    assert.match(missingGo.stderr, /TestLiveCompatEntrypointDCGrep/);
+
+    const passingGo = runCli(
+      [
+        "--runner",
+        "go",
+        "--require",
+        "TestLiveCompatEntrypointDevmap",
+        "--require",
+        "TestLiveCompatEntrypointDCGrep",
+      ],
+      "--- PASS: TestLiveCompatEntrypointDevmap (0.10s)\n--- PASS: TestLiveCompatEntrypointDCGrep (0.04s)\nPASS\n",
+    );
+    assert.equal(passingGo.status, 0, passingGo.stdout + passingGo.stderr);
   });
 });
