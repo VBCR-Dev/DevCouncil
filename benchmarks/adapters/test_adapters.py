@@ -222,11 +222,18 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root / "state"
-            for lang, expected_cql in (("java", "java-kotlin"), ("kotlin", "java-kotlin"), ("c", "cpp"), ("cpp", "cpp")):
+            for lang, expected_cql in (("java", "java-kotlin"), ("c", "cpp"), ("cpp", "cpp")):
                 ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language=lang)
                 argv = plugin.build_command(ctx).argv
                 self.assertIn(f"--language={expected_cql}", argv, lang)
                 self.assertIn("--build-mode=none", argv, lang)
+
+            # CodeQL extracts Kotlin only from a build.
+            kotlin_ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language="kotlin")
+            kotlin_argv = plugin.build_command(kotlin_ctx).argv
+            self.assertIn("--language=java-kotlin", kotlin_argv)
+            self.assertIn("--build-mode=autobuild", kotlin_argv)
+            self.assertNotIn("--build-mode=none", kotlin_argv)
 
             swift_ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language="swift")
             swift_auto = plugin.build_command(swift_ctx).argv
@@ -297,6 +304,46 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
             res = plugin.execute_blast_callers(ctx, "target", "a.py", lambda *a, **kw: None)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["files"], ["b.py", "c.py", "d.py"])
+
+    def test_serena_walk_cut_short_is_an_error_not_a_partial_answer(self) -> None:
+        plugin = get_plugin("serena")
+        on_second_hop = {"raise_error": ("boom", 30.0), "sleep": ("timed out", 4.0)}
+        for action, (expected, timeout) in on_second_hop.items():
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                state.mkdir()
+                fake_serena = _write_exec(
+                    root / "fake-serena",
+                    "import json, sys, time\n"
+                    "callers = {'target': ('b.py', ['b_one', 'b_two']), 'b_one': ('c.py', ['c_fn'])}\n"
+                    "for line in sys.stdin:\n"
+                    "    req = json.loads(line)\n"
+                    "    if 'id' not in req: continue\n"
+                    "    m = req['method']\n"
+                    "    res = {}\n"
+                    "    if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                    "    elif m == 'tools/list': res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
+                    "    elif m == 'tools/call':\n"
+                    "        args = req['params']['arguments']\n"
+                    "        if req['params']['name'] == 'find_symbol':\n"
+                    "            body = [{'name_path': 'target', 'relative_path': 'a.py', 'kind': 'Function'}]\n"
+                    "        else:\n"
+                    "            name = args['name_path']\n"
+                    f"            if name == 'b_one' and {action!r} == 'sleep': time.sleep(20)\n"
+                    "            file, names = callers.get(name, (None, []))\n"
+                    "            body = {file: {'Function': [{'name_path': n} for n in names]}} if file else {}\n"
+                    "        res = {'structuredContent': {'result': json.dumps(body)}}\n"
+                    f"        if args.get('name_path') == 'b_one' and {action!r} == 'raise_error':\n"
+                    "            res = {'isError': True, 'content': [{'type': 'text', 'text': 'boom'}]}\n"
+                    "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n",
+                )
+                ctx = PeerContext(binary=str(fake_serena), root=root, state=state, project="p", language="python")
+                res = plugin.execute_blast_callers(ctx, "target", "a.py", lambda *a, **kw: None, timeout=timeout)
+                self.assertFalse(res["ok"], res)
+                self.assertEqual(res["files"], [])
+                self.assertIn("incomplete: hop 2 failed", res["error"])
+                self.assertIn(expected, res["error"])
 
     def test_impact_names_the_defining_file_and_cbm_owns_its_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

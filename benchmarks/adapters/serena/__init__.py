@@ -218,7 +218,12 @@ class SerenaPlugin(PeerAdapterPlugin):
         *,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
-        """Run bounded 3-hop Serena callers BFS via a single stdio MCP session."""
+        """Run bounded 3-hop Serena callers BFS via a single stdio MCP session.
+
+        A walk that the deadline or a failed call cuts short is an error, not an
+        answer: its files are a part of what Serena would have said, and scoring
+        them would understate Serena.
+        """
         server_spec = self.server_command(ctx)
         case_ctx = PeerContext(
             binary=ctx.binary,
@@ -268,16 +273,17 @@ class SerenaPlugin(PeerAdapterPlugin):
                     next_frontier: list[tuple[str, str]] = []
                     for sym_name, sym_file in frontier:
                         if time.monotonic() >= deadline:
-                            break
+                            raise McpStdioError(f"incomplete: {timeout}s deadline reached at hop {hop}")
                         call_args: dict[str, Any] = {"name_path": sym_name}
                         if sym_file:
                             call_args["relative_path"] = sym_file
                         try:
                             raw = client.call_tool("find_referencing_symbols", call_args, timeout=_remaining())
-                        except McpStdioError:
-                            if hop == 1 and sym_name == root_name and sym_file == root_file:
-                                raise
-                            continue
+                        except McpStdioError as exc:
+                            detail = str(exc)[-200:]
+                            raise McpStdioError(
+                                f"incomplete: hop {hop} failed for {sym_name[:60]}: {detail}"
+                            ) from exc
                         ref_files, ref_symbols = _extract_serena_references(raw, ctx.root)
                         files.update(ref_files)
                         if hop < _SERENA_MAX_HOPS:
@@ -286,7 +292,7 @@ class SerenaPlugin(PeerAdapterPlugin):
                                 if key not in visited:
                                     visited.add(key)
                                     next_frontier.append(key)
-                    if not next_frontier or time.monotonic() >= deadline:
+                    if not next_frontier:
                         break
                     frontier = next_frontier
 

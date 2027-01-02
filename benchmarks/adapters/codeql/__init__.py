@@ -163,6 +163,10 @@ class CodeQLPlugin(PeerAdapterPlugin):
                 if (ctx.root / "Package.swift").is_file():
                     return ["--build-mode=manual", "--command=swift build"]
                 return ["--build-mode=autobuild"]
+            if detect_repo_language(ctx.root, explicit=ctx.language, def_file=ctx.def_file) == "kotlin":
+                # Without a build CodeQL extracts Java but no Kotlin, so the
+                # database would hold nothing to find.
+                return ["--build-mode=autobuild"]
             return ["--build-mode=none"]
         return []
 
