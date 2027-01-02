@@ -3715,6 +3715,44 @@ path, or `file::symbol` for both `from` and `to`"
         Ok(starts)
     }
 
+    /// Whether `path` is an indexed file of a format that has no declarations
+    /// for any reader to find (Markdown, JSON, YAML, TOML, configuration).
+    ///
+    /// Such a target matches no traversal start because there is none, which is
+    /// a measured answer and not a check that was skipped. A path the index
+    /// does not hold is never one, and neither is a file of any other language:
+    /// its missing symbols may be symbols that could not be read.
+    fn declares_nothing_by_format(
+        &self,
+        path: &str,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+    ) -> anyhow::Result<bool> {
+        let declares_nothing = |language: &str| {
+            language != "notebook" && !devmap_extract::fallback::applies_to(language)
+        };
+        if let Some(summary) = summary {
+            let mut path = path.to_string();
+            if let Some(stacked) = self.stacked {
+                match stacked.overlay_file_override(&path) {
+                    crate::stacked::OverlayFileOverride::Tombstoned
+                    | crate::stacked::OverlayFileOverride::InvalidPath => return Ok(false),
+                    crate::stacked::OverlayFileOverride::Added(ext) => {
+                        return Ok(declares_nothing(&ext.language))
+                    }
+                    crate::stacked::OverlayFileOverride::FallbackBase(normalized) => {
+                        path = normalized.to_string();
+                    }
+                }
+            }
+            return Ok(summary
+                .file_meta(&path)
+                .is_some_and(|meta| declares_nothing(meta.language)));
+        }
+        Ok(self
+            .latest_file(path)?
+            .is_some_and(|file| declares_nothing(&file.language)))
+    }
+
     /// Definitions matching `query`, each with its source, both call-graph
     /// directions, and one layered blast radius over all of them.
     ///
@@ -4474,11 +4512,15 @@ path, or `file::symbol` for both `from` and `to`"
             }
         };
         let mut unmatched_files: Vec<&str> = Vec::new();
+        let mut undeclaring = 0usize;
         for ((target, norm), matched) in targets.iter().zip(&normalized).zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
                 if let Some(file) = query_file(norm.trim()) {
                     unmatched_files.push(file);
+                }
+                if self.declares_nothing_by_format(norm.trim(), summary)? {
+                    undeclaring += 1;
                 }
                 continue;
             }
@@ -4496,6 +4538,7 @@ path, or `file::symbol` for both `from` and `to`"
         let mut walk = BlastWalk {
             seeds,
             unmatched,
+            undeclaring,
             bands: Vec::new(),
             total_impacted: 0,
             stop: TraversalStop {
@@ -4512,6 +4555,11 @@ path, or `file::symbol` for both `from` and `to`"
             every_start_is_blind: call_blind.every_start_is_blind(),
         };
         if walk.seeds.is_empty() {
+            // Every target is an indexed file of a format that declares
+            // nothing: the empty answer was measured.
+            if !targets.is_empty() && walk.undeclaring == targets.len() {
+                return Ok(walk);
+            }
             walk.unresolved_seeds = true;
             if let Some(blind) = call_blind.reason() {
                 walk.call_blind_refusal = Some(format!(
