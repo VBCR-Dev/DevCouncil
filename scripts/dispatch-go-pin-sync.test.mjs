@@ -48,7 +48,7 @@ describe("DevCouncil dispatch-go-pin-sync", () => {
     assert.ok(calls[0].args.includes("event_type=devcouncil-go-pin-bump"));
     assert.ok(calls[0].args.includes("client_payload[go_version]=1.27.6"));
     assert.ok(calls[0].args.includes(`client_payload[commit]=${commit}`));
-    assert.ok(calls[1].args.includes("repos/bharathvbcr/GitPulse/dispatches"));
+    assert.ok(calls[1].args.includes("repos/bharathvbcr/WayLode/dispatches"));
   });
 
   it("warns and skips in GitHub Actions when CONSUMER_DISPATCH_TOKEN is unset", () => {

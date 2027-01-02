@@ -107,7 +107,7 @@ jobs:
         if: matrix.consumer == 'gitpulse'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: bharathvbcr/GitPulse
+          repository: bharathvbcr/WayLode
           ref: ${{ env.GITPULSE_REF }}
           path: consumer
           token: ${{ secrets.CONSUMER_READ_TOKEN || github.token }}

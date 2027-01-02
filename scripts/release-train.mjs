@@ -40,7 +40,7 @@ export const MANAGED_REPOS = Object.freeze([
   "bharathvbcr/DevCouncil",
   "bharathvbcr/Manvi",
   "bharathvbcr/Jarvis",
-  "bharathvbcr/GitPulse",
+  "bharathvbcr/WayLode",
   "bharathvbcr/gusset",
 ]);
 
@@ -460,7 +460,7 @@ export function planRepoUpdates(repoName, repoDir, targetManifest) {
         modulePins,
       }),
     );
-  } else if (repoName === "GitPulse") {
+  } else if (repoName === "WayLode" || repoName === "GitPulse") {
     planFile("go/go.mod", (b) => updateGoModText(b ?? "", { goVersion, goToolchain }));
     planFile("rust-toolchain.toml", (b) => updateRustToolchainText(b, rustVersion));
     for (const wf of [
@@ -878,7 +878,7 @@ async function runCli(argv) {
             mkdirSync(path.dirname(full), { recursive: true });
             writeFileSync(full, ch.after, "utf8");
           }
-          if (plan.repo === "GitPulse" && plan.needsRevendor) {
+          if ((plan.repo === "WayLode" || plan.repo === "GitPulse") && plan.needsRevendor) {
             const vendorJson = JSON.parse(
               readFileSync(path.join(repoDir, "src-tauri/vendored/VENDOR.json"), "utf8"),
             );

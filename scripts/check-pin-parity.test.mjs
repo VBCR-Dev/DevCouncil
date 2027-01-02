@@ -34,7 +34,7 @@ function makeFixture(overrides = {}) {
         pseudo_version: "v0.0.4-0.20261205023559-4bf426aeaa18",
       },
     },
-    consumers: ["bharathvbcr/Manvi", "bharathvbcr/Jarvis", "bharathvbcr/GitPulse", "bharathvbcr/gusset"],
+    consumers: ["bharathvbcr/Manvi", "bharathvbcr/Jarvis", "bharathvbcr/WayLode", "bharathvbcr/gusset"],
     ...overrides.manifest,
   };
   writeFileSync(path.join(dir, "release-train.json"), JSON.stringify(manifest, null, 2));
