@@ -1366,6 +1366,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `ExtractedSymbol` entries with `is_declaration: true` so header edits carry
 /// normal symbol spans and `devmap-resolve` can link prototypes to `.c`
 /// definitions via `EdgeKind::Defines` and resolve `#include`-scoped calls.
+///
+/// Also under 162: a key of a Go struct literal is a reference qualified by the
+/// literal's type, `GoVar::init` keeps the initializer of a typed package
+/// variable and grouped `var (...)` specs are read, a Rust tuple pattern records
+/// which element of the initializer each name takes, and a Rust chain records
+/// the binding of its root for every chain and sees through `unwrap_or_else`.
+/// An earlier payload lacks these facts, so a file nobody edits would keep the
+/// edges of the older extractor.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "162";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

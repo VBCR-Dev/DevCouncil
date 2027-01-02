@@ -336,23 +336,24 @@ use devmap_extract::par_try_map_largest_first;
 /// or poisoned type is read by its file, scope and name instead of by one string
 /// joined from them, so the dependency buckets recorded for those tables name
 /// something else.
-/// 54 extends Go build-variant resolution to package-level `const`/`var`
-/// (`SymbolKind::Variable`) declarations and emits `References` dispatch edges
-/// for bare Go `ReferenceKind::Name` references that fall back to
-/// `go_build_variants`, so stored Go reference edges and dead verdicts are
-/// stale.
-/// 54 also resolves Go keyed struct literal field keys (`Command{run: ...}`,
-/// `pkg.Command{run: ...}`, and implicit nested slice/map element literals)
-/// against struct `SymbolKind::Field` nodes (and embedded struct fields),
-/// classifying external struct literals as `External` and function-local
-/// struct literals as `LocalBinding`. Stored Go reference edges and unresolved
-/// rows from earlier epochs are stale.
-/// 54 also links: C-family header function prototypes (`ExtractedSymbol::is_declaration`)
-/// are linked from non-static `.c`/impl definitions via `EdgeKind::Defines`
-/// and bare C-family function calls resolve via transitive
-/// `cstyle_included_files` (`Resolution::ImportScoped`) to the linked
-/// definition (or header prototype when external / multi-implementation), so
-/// stored C-family edges and unresolved rows are stale.
+///
+/// 54 changes edges, unresolved rows and dead verdicts in three families:
+///
+/// - Go: build variants cover package-level `const`/`var`
+///   (`SymbolKind::Variable`) and a bare `ReferenceKind::Name` falls back to
+///   `go_build_variants` with `References` dispatch edges. A keyed struct
+///   literal (`Command{run: ...}`, `pkg.Command{run: ...}`, an implicit nested
+///   element) resolves its keys to `SymbolKind::Field` symbols, embedded ones
+///   included; an external struct is `External`, a function-local one
+///   `LocalBinding`. A call through a package-level function variable also
+///   reaches the function its initializer names.
+/// - C family: a header prototype (`ExtractedSymbol::is_declaration`) is linked
+///   from its non-static definitions by `EdgeKind::Defines`, and a bare call
+///   resolves through `cstyle_included_files` (`Resolution::ImportScoped`) to
+///   the definition, or to the prototype when that is external or has several.
+/// - Rust: a receiver chain is typed through a `crate::`/`super::`/`self::`
+///   factory call, through `Mutex`, `RwLock`, `Option` and `Result` hops, and
+///   from a name bound by a tuple pattern.
 pub const RESOLUTION_REUSE_EPOCH: &str = "54";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
