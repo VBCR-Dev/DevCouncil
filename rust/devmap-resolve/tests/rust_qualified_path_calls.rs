@@ -1381,3 +1381,42 @@ fn a_structured_receiver_chain_preserves_rust_static_type_roots() {
         call_edges(&result, "Client.send")
     );
 }
+
+/// A module-path factory hands its written type to the hops after it, so a lock
+/// it returns is peeled as it is for a chain that starts at a local.
+#[test]
+fn a_crate_path_factory_returning_a_wrapper_types_the_value_inside() {
+    for (returns, hops) in [
+        ("std::sync::Mutex<Client>", ".lock().unwrap()"),
+        ("Result<Client, String>", ".unwrap()"),
+        ("Option<Client>", ".expect(\"client\")"),
+    ] {
+        let factory = format!(
+            "pub struct Client;\nimpl Client {{\n    pub fn send(&self) {{}}\n}}\n\
+             pub fn make() -> {returns} {{\n    todo!()\n}}\n"
+        );
+        let caller = format!("pub fn run() {{\n    crate::factory::make(){hops}.send();\n}}\n");
+        let (_, result) = resolve(&[
+            (
+                "crates/thing/src/lib.rs",
+                "pub mod factory;\npub mod caller;\npub mod decoy;\n",
+            ),
+            ("crates/thing/src/factory.rs", factory.as_str()),
+            ("crates/thing/src/caller.rs", caller.as_str()),
+            (
+                "crates/thing/src/decoy.rs",
+                "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+            ),
+        ]);
+        assert_eq!(
+            call_edges(&result, "Client.send").len(),
+            1,
+            "{returns}{hops} should reach Client.send: {:?}",
+            classes_of(&result, "send")
+        );
+        assert!(
+            call_edges(&result, "Other.send").is_empty(),
+            "{returns}{hops}"
+        );
+    }
+}
