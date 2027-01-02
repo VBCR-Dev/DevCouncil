@@ -488,6 +488,14 @@ fn doctor_report(
             serde_json::json!(env!("DEVMAP_CONTRACT_MANIFEST_DIGEST")),
         );
         fields.insert(
+            "schema_versions_digest".into(),
+            serde_json::json!(env!("DEVMAP_SCHEMA_VERSIONS_DIGEST")),
+        );
+        fields.insert(
+            "devmap_tools_digest".into(),
+            serde_json::json!(env!("DEVMAP_TOOLS_DIGEST")),
+        );
+        fields.insert(
             "dc_store".into(),
             serde_json::json!(dc_store::SCHEMA_VERSION),
         );
@@ -1445,6 +1453,16 @@ mod tests {
             report["contract_manifest_digest"].as_str(),
             manifest["digest"].as_str(),
             "doctor contract_manifest_digest must match shared contracts manifest"
+        );
+        assert_eq!(
+            report["schema_versions_digest"].as_str(),
+            manifest["files"]["schema-versions/v1.json"].as_str(),
+            "doctor schema_versions_digest must match DevCouncil-owned schema-versions/v1.json digest"
+        );
+        assert_eq!(
+            report["devmap_tools_digest"].as_str(),
+            manifest["files"]["devmap-tools.json"].as_str(),
+            "doctor devmap_tools_digest must match DevCouncil-owned devmap-tools.json digest"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

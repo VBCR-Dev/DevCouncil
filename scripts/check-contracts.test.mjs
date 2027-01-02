@@ -119,4 +119,67 @@ describe("check-contracts (DevCouncil)", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("rejects simulated v1.2.0 digest collisions, in-place semver mutations, and foreign-owned file edits", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "dc-governance-test-"));
+    try {
+      cpSync(path.join(REPO_ROOT, "packages", "shared-contracts"), path.join(tmp, "packages", "shared-contracts"), { recursive: true });
+      const pkgDir = path.join(tmp, "packages", "shared-contracts");
+      const manPath = path.join(pkgDir, "manifest.json");
+      const pkgJsonPath = path.join(pkgDir, "package.json");
+
+      // 1. Simulated v1.2.0 collision must fail closed
+      const collided = JSON.parse(readFileSync(manPath, "utf8"));
+      collided.version = "1.2.0";
+      collided.digest = sharedContracts.computeManifestDigest(collided);
+      writeFileSync(manPath, `${JSON.stringify(collided, null, 2)}\n`, "utf8");
+      const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+      pkgJson.version = "1.2.0";
+      writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`, "utf8");
+
+      const collidedRes = checkContracts(tmp);
+      assert.equal(collidedRes.ok, false);
+      assert.ok(
+        collidedRes.errors.some((e) => e.includes("1.2.0") && (e.includes("immutable") || e.includes("collision") || e.includes("retired"))),
+        `expected v1.2.0 collision error, got: ${collidedRes.errors.join("; ")}`,
+      );
+
+      // 2. In-place mutation of a published version digest without a semver bump must fail closed
+      const baseManifest = sharedContracts.readManifest(path.join(REPO_ROOT, "packages", "shared-contracts"));
+      const mutated = structuredClone(baseManifest);
+      mutated.files["schema-versions/v1.json"] = "b".repeat(64);
+      mutated.digest = sharedContracts.computeManifestDigest(mutated);
+      assert.equal(typeof sharedContracts.verifyContractGovernance, "function", "verifyContractGovernance must be exported");
+      const inPlaceRes = sharedContracts.verifyContractGovernance(pkgDir, {
+        repoName: "DevCouncil",
+        manifest: mutated,
+        packageVersion: mutated.version,
+        baseManifest,
+      });
+      assert.equal(inPlaceRes.ok, false);
+      assert.ok(
+        inPlaceRes.errors.some((e) => e.includes("semver") || e.includes("immutable")),
+        `expected semver immutability error, got: ${inPlaceRes.errors.join("; ")}`,
+      );
+
+      // 3. DevCouncil editing Manvi-owned serve.ops.schema.json must fail closed
+      const foreignEdit = structuredClone(baseManifest);
+      foreignEdit.version = "1.4.0";
+      foreignEdit.files["serve.ops.schema.json"] = "c".repeat(64);
+      foreignEdit.digest = sharedContracts.computeManifestDigest(foreignEdit);
+      const foreignRes = sharedContracts.verifyContractGovernance(pkgDir, {
+        repoName: "DevCouncil",
+        manifest: foreignEdit,
+        packageVersion: "1.4.0",
+        baseManifest,
+      });
+      assert.equal(foreignRes.ok, false);
+      assert.ok(
+        foreignRes.errors.some((e) => e.includes("serve.ops.schema.json") && e.includes("Manvi")),
+        `expected foreign ownership error, got: ${foreignRes.errors.join("; ")}`,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

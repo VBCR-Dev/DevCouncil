@@ -74,8 +74,41 @@ fn emit_contract_metadata(repo: &Path) {
             manifest_path.display()
         );
     }
+    let schema_versions_digest = extract_json_string(&raw, "schema-versions/v1.json")
+        .unwrap_or_else(|| {
+            panic!(
+                "shared contracts manifest {} missing non-empty \"schema-versions/v1.json\"",
+                manifest_path.display()
+            )
+        });
+    if schema_versions_digest.len() != 64
+        || !schema_versions_digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        panic!(
+            "shared contracts manifest {} has invalid sha256 digest for schema-versions/v1.json: {schema_versions_digest:?}",
+            manifest_path.display()
+        );
+    }
+    let devmap_tools_digest = extract_json_string(&raw, "devmap-tools.json").unwrap_or_else(|| {
+        panic!(
+            "shared contracts manifest {} missing non-empty \"devmap-tools.json\"",
+            manifest_path.display()
+        )
+    });
+    if devmap_tools_digest.len() != 64
+        || !devmap_tools_digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        panic!(
+            "shared contracts manifest {} has invalid sha256 digest for devmap-tools.json: {devmap_tools_digest:?}",
+            manifest_path.display()
+        );
+    }
     println!("cargo:rustc-env=DEVMAP_CONTRACT_PACKAGE_VERSION={version}");
     println!("cargo:rustc-env=DEVMAP_CONTRACT_MANIFEST_DIGEST={digest}");
+    println!("cargo:rustc-env=DEVMAP_SCHEMA_VERSIONS_DIGEST={schema_versions_digest}");
+    println!("cargo:rustc-env=DEVMAP_TOOLS_DIGEST={devmap_tools_digest}");
 }
 
 fn extract_json_string<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
