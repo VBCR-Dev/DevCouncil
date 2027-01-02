@@ -957,18 +957,21 @@ def test_live_mode_never_falls_back_to_fixture_replay_and_classifies_missing_bin
         assert arm_sum["infra_failures"]["count"] == len(v2_manifest["cases"]) * 3
 
 
-def test_live_mode_with_ablation_arms_lappi_socket_and_paired_lifts(tmp_path: Path) -> None:
-    import socket
+def test_live_mode_with_ablation_arms_lappi_socket_and_paired_lifts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import stat
-    import tempfile
-    import threading
 
     bench = _import_harness()
+
+    # Set an ambient LAPPI_SOCKET to verify non-Lappi arms never inherit it
+    monkeypatch.setenv("LAPPI_SOCKET", "/tmp/ambient-leaked-lappi.sock")
 
     # Build a structured (file, start_line, end_line, severity) lookup from the v3 manifest
     # so fake_manvi.py matches added hunk line ranges without grepping for leaked BUG comments.
     v3_manifest = json.loads(V3_MANIFEST_PATH.read_text(encoding="utf-8"))
     target_ranges_path = tmp_path / "target_ranges.json"
+    invocations_log_path = tmp_path / "invocations.jsonl"
     target_ranges: dict[str, list[dict]] = {}
     for case in v3_manifest["cases"]:
         target_ranges[case["head_sha"]] = [
@@ -982,174 +985,207 @@ def test_live_mode_with_ablation_arms_lappi_socket_and_paired_lifts(tmp_path: Pa
         ]
     target_ranges_path.write_text(json.dumps(target_ranges), encoding="utf-8")
 
-    # Fake manvi binary that respects --no-devmap and --no-devcouncil flags using structured line-range matching
+    expected_sock_path = str(tmp_path / "lappi-pr-triage.sock")
+
+    # Fake manvi binary that respects --no-devmap, --no-devcouncil, --lappi-mode, --lappi-timeout,
+    # and LAPPI_SOCKET, emitting canonical PRReviewResult + lappi_first_pass telemetry.
     fake_manvi = tmp_path / "fake_manvi.py"
     fake_manvi.write_text(
         f"""#!/usr/bin/env python3
-import json, subprocess, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
 no_devmap = "--no-devmap" in args
 no_devcouncil = "--no-devcouncil" in args
+lappi_mode = args[args.index("--lappi-mode") + 1] if "--lappi-mode" in args else ""
+lappi_timeout = args[args.index("--lappi-timeout") + 1] if "--lappi-timeout" in args else ""
 checkout = args[args.index("--checkout") + 1]
 base = args[args.index("--base") + 1]
 head = args[args.index("--head") + 1]
+lappi_sock = os.environ.get("LAPPI_SOCKET")
+
+with open({str(invocations_log_path)!r}, "a", encoding="utf-8") as log_fh:
+    log_fh.write(json.dumps({{
+        "lappi_mode": lappi_mode,
+        "lappi_timeout": lappi_timeout,
+        "lappi_socket": lappi_sock,
+        "no_devmap": no_devmap,
+        "no_devcouncil": no_devcouncil,
+        "head": head,
+    }}) + "\\n")
+
 with open({str(target_ranges_path)!r}, encoding="utf-8") as fh:
     ranges = json.load(fh).get(head, [])
 diff = subprocess.check_output(["git", "-C", checkout, "diff", f"{{base}}..{{head}}"], text=True)
+
+has_defects = len(ranges) > 0
+lappi_fp = None
+if lappi_mode in ("local-only", "enforce"):
+    if not lappi_sock:
+        lappi_fp = {{
+            "status": "not_run",
+            "reading": "not_asked",
+            "decision": "escalate",
+            "escalated": True,
+            "escalation_reason": "lappi client not configured",
+            "latency_ms": 0,
+        }}
+    elif has_defects:
+        lappi_fp = {{
+            "status": "escalated",
+            "reading": "model_answered",
+            "decision": "escalate",
+            "escalated": True,
+            "escalation_reason": "model_escalated",
+            "latency_ms": 12,
+        }}
+    else:
+        lappi_fp = {{
+            "status": "passed",
+            "reading": "model_answered",
+            "decision": "pass",
+            "escalated": False,
+            "latency_ms": 8,
+        }}
+
 findings = []
-matched = set()
-cur_file = None
-line_no = 0
-for raw in diff.splitlines():
-    if raw.startswith("+++ b/"):
-        cur_file = raw[6:].strip()
-    elif raw.startswith("@@ "):
-        part = raw.split("+")[1].split(" ")[0].split(",")[0]
-        line_no = int(part)
-    elif raw.startswith("+") and not raw.startswith("+++"):
-        text = raw[1:]
-        if cur_file and text.strip():
-            for idx, r in enumerate(ranges):
-                if idx in matched:
-                    continue
-                if r["file"] == cur_file and r["start_line"] <= line_no <= r["end_line"]:
-                    if not (no_devmap and cur_file.endswith(".rs")):
-                        if not (no_devcouncil and cur_file.endswith(".go")):
-                            matched.add(idx)
-                            findings.append({{
-                                "id": f"f-{{cur_file}}-{{line_no}}",
-                                "severity": r["severity"],
-                                "category": "correctness",
-                                "confidence": "high",
-                                "location": f"{{cur_file}}:{{line_no}}",
-                                "quote": text.strip(),
-                                "summary": "Detected defect in added hunk range",
-                            }})
-        line_no += 1
-    elif raw.startswith(" "):
-        line_no += 1
+run_reviewers = (lappi_mode == "off") or (lappi_mode == "enforce" and lappi_fp and lappi_fp["escalated"])
+if run_reviewers:
+    matched = set()
+    cur_file = None
+    line_no = 0
+    for raw in diff.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:].strip()
+        elif raw.startswith("@@ "):
+            part = raw.split("+")[1].split(" ")[0].split(",")[0]
+            line_no = int(part)
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            text = raw[1:]
+            if cur_file and text.strip():
+                for idx, r in enumerate(ranges):
+                    if idx in matched:
+                        continue
+                    if r["file"] == cur_file and r["start_line"] <= line_no <= r["end_line"]:
+                        if not (no_devmap and cur_file.endswith(".rs")):
+                            if not (no_devcouncil and cur_file.endswith(".go")):
+                                matched.add(idx)
+                                findings.append({{
+                                    "id": f"f-{{cur_file}}-{{line_no}}",
+                                    "severity": r["severity"],
+                                    "category": "correctness",
+                                    "confidence": "high",
+                                    "location": f"{{cur_file}}:{{line_no}}",
+                                    "quote": text.strip(),
+                                    "summary": "Detected defect in added hunk range",
+                                }})
+            line_no += 1
+        elif raw.startswith(" "):
+            line_no += 1
+
+if lappi_mode == "local-only":
+    verdict = "needs_review" if (lappi_fp and lappi_fp["escalated"]) else "no_concerns_found"
+    exit_code = 11 if verdict == "needs_review" else 0
+    budget = {{"input_tokens": 0, "output_tokens": 0, "unpriced": True}}
+else:
+    verdict = "changes_required" if findings else "no_concerns_found"
+    exit_code = 10 if findings else 0
+    budget = {{"input_tokens": 120 if run_reviewers else 0, "output_tokens": 40 if run_reviewers else 0, "unpriced": True}}
+
 res = {{
     "ok": True,
     "review_record": {{"findings": findings}},
     "comments": [],
     "unanchored_findings": [],
-    "budget": {{"input_tokens": 120, "output_tokens": 40, "unpriced": True}},
-    "verdict": {{"recommendation": "changes_required" if findings else "no_concerns_found"}},
+    "budget": budget,
+    "verdict": {{"recommendation": verdict}},
 }}
+if lappi_fp is not None:
+    res["lappi_first_pass"] = lappi_fp
 print(json.dumps(res))
-sys.exit(10 if findings else 0)
+sys.exit(exit_code)
 """,
         encoding="utf-8",
     )
     fake_manvi.chmod(fake_manvi.stat().st_mode | stat.S_IEXEC)
 
-    # Structured set of defective file paths for the fake Lappi socket server (no BUG comment grepping)
-    defective_files = {
-        d["file"] for case in v3_manifest["cases"] for d in case["ground_truth_defects"]
-    }
+    out_dir = tmp_path / "live_ablation_out"
+    rc = bench.main(
+        [
+            "--corpus",
+            str(V3_MANIFEST_PATH),
+            "--mode",
+            "live",
+            "--repeats",
+            "3",
+            "--n-boot",
+            "200",
+            "--arms",
+            "manvi_full,manvi_no_devmap,manvi_no_devcouncil,manvi_bare_llm,lappi_pr_first_pass,lappi_pr_plus_manvi_full",
+            "--manvi-bin",
+            str(fake_manvi),
+            "--lappi-socket",
+            expected_sock_path,
+            "--timeout",
+            "45",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    records = json.loads((out_dir / "records.json").read_text(encoding="utf-8"))
+    invocations = [
+        json.loads(line)
+        for line in invocations_log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
-    # Fake Lappi Unix socket server implementing the exact JSON-line code.defect_class contract
-    sock_dir = tempfile.mkdtemp(prefix="lappi-")
-    sock_path = Path(sock_dir) / "qd.sock"
-    stop_evt = threading.Event()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(sock_path))
-    srv.listen(16)
-    srv.settimeout(0.2)
+    # Verify CLI flags and LAPPI_SOCKET isolation on every invocation
+    off_invocations = [inv for inv in invocations if inv["lappi_mode"] == "off"]
+    local_only_invocations = [inv for inv in invocations if inv["lappi_mode"] == "local-only"]
+    enforce_invocations = [inv for inv in invocations if inv["lappi_mode"] == "enforce"]
+    n_cases = len(v3_manifest["cases"])
+    assert len(off_invocations) == 4 * n_cases * 3
+    assert len(local_only_invocations) == n_cases * 3
+    assert len(enforce_invocations) == n_cases * 3
+    for inv in off_invocations:
+        assert inv["lappi_socket"] is None, "Non-Lappi arms must not receive LAPPI_SOCKET"
+        assert inv["lappi_timeout"] == "10s"
+    for inv in local_only_invocations + enforce_invocations:
+        assert inv["lappi_socket"] == expected_sock_path
+        assert inv["lappi_timeout"] == "10s"
 
-    def _serve_lappi() -> None:
-        import base64
+    # lappi_pr_first_pass must emit zero line-level findings and still be verified
+    fp_records = [r for r in records if r["arm"] == "lappi_pr_first_pass"]
+    assert len(fp_records) == n_cases * 3
+    for r in fp_records:
+        assert r["findings_count"] == 0
+        assert r["raw_findings_count"] == 0
+        assert r["tp"] == 0
+        assert r["fp"] == 0
+        assert isinstance(r["first_pass_escalated"], bool)
+        assert isinstance(r["first_pass_missed"], bool)
 
-        while not stop_evt.is_set():
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            with conn:
-                data = b""
-                while not data.endswith(b"\n"):
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    data += chunk
-                if not data:
-                    continue
-                req = json.loads(data.decode("utf-8"))
-                ctx = base64.b64decode(req["context_b64"]).decode("utf-8", errors="replace")
-                first_line = ctx.splitlines()[0] if ctx.splitlines() else ""
-                ctx_file = first_line[len("file: "):].strip() if first_line.startswith("file: ") else ""
-                is_buggy = ctx_file in defective_files
-                reply = {
-                    "status": "ok",
-                    "backend": "test-lappi",
-                    "slots": {
-                        "defect_class": {
-                            "value": "logic" if is_buggy else "clean",
-                            "conformal_set": ["logic"] if is_buggy else ["clean"],
-                            "score": 0.91,
-                            "noul": False,
-                            "degraded": False,
-                        },
-                        "defect_span": {
-                            "value": {"start_line": 1, "end_line": 1} if is_buggy else None,
-                            "conformal_set": [],
-                            "score": 0.85,
-                            "noul": not is_buggy,
-                            "degraded": False,
-                        },
-                    },
-                }
-                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+    assert summary["arms"]["lappi_pr_first_pass"]["status"] == "verified"
+    assert summary["arms"]["lappi_pr_plus_manvi_full"]["status"] == "verified"
 
-    t = threading.Thread(target=_serve_lappi, daemon=True)
-    t.start()
-    try:
-        out_dir = tmp_path / "live_ablation_out"
-        rc = bench.main(
-            [
-                "--corpus",
-                str(V3_MANIFEST_PATH),
-                "--mode",
-                "live",
-                "--repeats",
-                "3",
-                "--n-boot",
-                "200",
-                "--arms",
-                "manvi_full,manvi_no_devmap,manvi_no_devcouncil,manvi_bare_llm,lappi_pr_first_pass,lappi_pr_plus_manvi_full",
-                "--manvi-bin",
-                str(fake_manvi),
-                "--lappi-socket",
-                str(sock_path),
-                "--out",
-                str(out_dir),
-            ]
-        )
-        assert rc == 0
-        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    # Check escalation and miss-rate metrics on Lappi-PR arms
+    for lappi_arm in ("lappi_pr_first_pass", "lappi_pr_plus_manvi_full"):
+        metrics = summary["arms"][lappi_arm]["metrics"]
+        assert "first_pass_escalation_rate" in metrics
+        assert "first_pass_miss_rate" in metrics
+        assert metrics["first_pass_escalation_rate"]["median"] is not None
+        assert metrics["first_pass_miss_rate"]["median"] is not None
+        assert "p50" in metrics["precision"] and "p95" in metrics["precision"]
 
-        # Check escalation and miss-rate metrics on Lappi-PR arms
-        for lappi_arm in ("lappi_pr_first_pass", "lappi_pr_plus_manvi_full"):
-            metrics = summary["arms"][lappi_arm]["metrics"]
-            assert "first_pass_escalation_rate" in metrics
-            assert "first_pass_miss_rate" in metrics
-            assert metrics["first_pass_escalation_rate"]["median"] is not None
-            assert metrics["first_pass_miss_rate"]["median"] is not None
-            assert "p50" in metrics["precision"] and "p95" in metrics["precision"]
-
-        # Check paired ablation lifts for DevMap, DevCouncil, and Lappi-PR
-        lifts = summary["ablation_lifts"]
-        for integration in ("devmap", "devcouncil", "lappi_pr"):
-            assert integration in lifts, f"Missing paired ablation lift for {integration}"
-            assert "recall" in lifts[integration]
-            assert "ci_95_low" in lifts[integration]["recall"]
-            assert "ci_95_high" in lifts[integration]["recall"]
-    finally:
-        stop_evt.set()
-        srv.close()
-        t.join(timeout=2.0)
+    # Check paired ablation lifts for DevMap, DevCouncil, and Lappi-PR
+    lifts = summary["ablation_lifts"]
+    for integration in ("devmap", "devcouncil", "lappi_pr"):
+        assert integration in lifts, f"Missing paired ablation lift for {integration}"
+        assert lifts[integration]["status"] == "verified"
+        assert "recall" in lifts[integration]
+        assert "ci_95_low" in lifts[integration]["recall"]
+        assert "ci_95_high" in lifts[integration]["recall"]
 
 
 def test_parity_doc_links_to_existing_committed_benchmark_results() -> None:
@@ -1727,4 +1763,351 @@ def test_live_manvi_and_prgate_preserve_rejection_and_degradation_diagnostics(
     assert "missing or invalid line number" in prec["rejected_finding_details"][0]["reason"]
 
 
+# ---------------------------------------------------------------------------
+# 11. Lappi-PR routing through `manvi review --json --lappi-mode`
+# ---------------------------------------------------------------------------
 
+
+def test_legacy_lappi_socket_client_removed() -> None:
+    bench = _import_harness()
+    for removed in (
+        "_split_diff_by_file",
+        "_query_lappi_socket",
+        "_run_live_lappi_first_pass",
+        "_run_live_lappi_plus_manvi",
+        "_LAPPI_DEFECT_CLASS_TASK",
+        "_LAPPI_MAX_FILES_PER_RUN",
+    ):
+        assert not hasattr(bench, removed), f"Legacy Lappi symbol {removed} must be removed"
+
+
+def test_run_live_manvi_lappi_mode_flags_timeout_cap_and_socket_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+    monkeypatch.setenv("LAPPI_SOCKET", "/tmp/ambient-host-lappi.sock")
+
+    captured: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured.append((list(cmd), dict(kwargs["env"])))
+        mode = cmd[cmd.index("--lappi-mode") + 1]
+        payload = {
+            "ok": True,
+            "review_record": {"findings": []},
+            "comments": [],
+            "unanchored_findings": [],
+            "budget": {"input_tokens": 10, "output_tokens": 5, "unpriced": True},
+        }
+        if mode != "off":
+            payload["lappi_first_pass"] = {
+                "status": "escalated",
+                "reading": "model_answered",
+                "decision": "escalate",
+                "escalated": True,
+                "escalation_reason": "model_escalated",
+                "latency_ms": 9,
+            }
+        return subprocess.CompletedProcess(cmd, 11 if mode == "local-only" else 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. Baseline arm (lappi_mode="off") passes --lappi-mode off, caps --lappi-timeout at 10s, and strips LAPPI_SOCKET
+    rec_off = bench._run_live_manvi(
+        arm="manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=60.0,
+        sandbox_home=tmp_path / "home_off",
+        lappi_mode="off",
+        lappi_socket="/tmp/explicit-lappi.sock",
+    )
+    assert rec_off["status"] == "ok"
+    cmd_off, env_off = captured[-1]
+    assert cmd_off[cmd_off.index("--lappi-mode") + 1] == "off"
+    assert cmd_off[cmd_off.index("--lappi-timeout") + 1] == "10s"
+    assert "LAPPI_SOCKET" not in env_off
+    assert "first_pass_escalated" not in rec_off
+
+    # 2. local-only arm forwards LAPPI_SOCKET and respects timeout_s < 10s without capping down
+    rec_local = bench._run_live_manvi(
+        arm="lappi_pr_first_pass",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=4.2,
+        sandbox_home=tmp_path / "home_local",
+        lappi_mode="local-only",
+        lappi_socket="/tmp/explicit-lappi.sock",
+    )
+    assert rec_local["status"] == "ok"
+    cmd_local, env_local = captured[-1]
+    assert cmd_local[cmd_local.index("--lappi-mode") + 1] == "local-only"
+    assert cmd_local[cmd_local.index("--lappi-timeout") + 1] == "5s"
+    assert env_local["LAPPI_SOCKET"] == "/tmp/explicit-lappi.sock"
+
+    # 3. enforce arm forwards LAPPI_SOCKET and caps timeout at 10s
+    rec_enforce = bench._run_live_manvi(
+        arm="lappi_pr_plus_manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=25.0,
+        sandbox_home=tmp_path / "home_enforce",
+        lappi_mode="enforce",
+        lappi_socket="/tmp/explicit-lappi.sock",
+    )
+    assert rec_enforce["status"] == "ok"
+    cmd_enforce, env_enforce = captured[-1]
+    assert cmd_enforce[cmd_enforce.index("--lappi-mode") + 1] == "enforce"
+    assert cmd_enforce[cmd_enforce.index("--lappi-timeout") + 1] == "10s"
+    assert env_enforce["LAPPI_SOCKET"] == "/tmp/explicit-lappi.sock"
+
+
+def test_run_live_manvi_lappi_first_pass_parsing_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    defective_case = _sample_case()
+    clean_case = {**defective_case, "id": "rust-clean-01", "category": "clean_control", "ground_truth_defects": []}
+
+    def _invoke(payload: dict, *, arm: str, lappi_mode: str, case: dict, rc: int = 0) -> dict:
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(payload), stderr=""),
+        )
+        return bench._run_live_manvi(
+            arm=arm,
+            manvi_bin="manvi",
+            worktree_dir=tmp_path,
+            case=case,
+            rep=0,
+            rng_seed=1,
+            timeout_s=10.0,
+            sandbox_home=tmp_path / "home",
+            lappi_mode=lappi_mode,
+            lappi_socket="/tmp/lappi.sock",
+        )
+
+    # 1. local-only pass on defective PR -> first_pass_escalated=False, first_pass_missed=True, 0 findings emitted
+    rec_miss = _invoke(
+        {
+            "ok": True,
+            "review_record": {
+                "findings": [
+                    {
+                        "id": "f1",
+                        "severity": "major",
+                        "category": "correctness",
+                        "confidence": "high",
+                        "location": "src/lib.rs:43",
+                        "quote": "raw.parse().unwrap()",
+                        "summary": "Should not be emitted in local-only triage arm",
+                    }
+                ]
+            },
+            "lappi_first_pass": {
+                "status": "passed",
+                "reading": "model_answered",
+                "decision": "pass",
+                "escalated": False,
+                "latency_ms": 7,
+            },
+        },
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=defective_case,
+        rc=0,
+    )
+    assert rec_miss["status"] == "ok"
+    assert rec_miss["first_pass_escalated"] is False
+    assert rec_miss["first_pass_missed"] is True
+    assert rec_miss["findings_count"] == 0
+    assert rec_miss["raw_findings_count"] == 0
+    assert rec_miss["tp"] == 0
+    assert rec_miss["fn"] == 1
+
+    # 2. local-only pass on clean PR -> first_pass_escalated=False, first_pass_missed=False
+    rec_clean = _invoke(
+        {
+            "ok": True,
+            "review_record": {"findings": []},
+            "lappi_first_pass": {
+                "status": "passed",
+                "reading": "model_answered",
+                "decision": "pass",
+                "escalated": False,
+                "latency_ms": 6,
+            },
+        },
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=clean_case,
+        rc=0,
+    )
+    assert rec_clean["status"] == "ok"
+    assert rec_clean["first_pass_escalated"] is False
+    assert rec_clean["first_pass_missed"] is False
+
+    # 3. Escalation on refusal, error (backend_failed), or abstention records first_pass_escalated=True
+    for reading, reason in (
+        ("request_refused", "request_refused:calibration_entry_missing"),
+        ("backend_failed", "backend_failed:internal"),
+        ("model_abstained", "model_abstained"),
+    ):
+        rec_esc = _invoke(
+            {
+                "ok": True,
+                "review_record": {"findings": []},
+                "lappi_first_pass": {
+                    "status": "escalated",
+                    "reading": reading,
+                    "decision": "escalate",
+                    "escalated": True,
+                    "escalation_reason": reason,
+                    "latency_ms": 11,
+                },
+            },
+            arm="lappi_pr_plus_manvi_full",
+            lappi_mode="enforce",
+            case=defective_case,
+            rc=11,
+        )
+        assert rec_esc["status"] == "ok"
+        assert rec_esc["first_pass_escalated"] is True
+        assert rec_esc["first_pass_missed"] is False
+        assert rec_esc["lappi_first_pass"]["reading"] == reading
+        assert rec_esc["lappi_first_pass"]["escalation_reason"] == reason
+
+    # 4. Missing lappi_first_pass fails closed with infra_error
+    rec_missing = _invoke(
+        {"ok": True, "review_record": {"findings": []}},
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=defective_case,
+        rc=0,
+    )
+    assert rec_missing["status"] == "infra_error"
+    assert rec_missing["stop_reason"] == "error:MissingLappiFirstPass"
+
+    # 5. Unavailable reading fails closed with infra_error (or timeout on deadline)
+    rec_unavail = _invoke(
+        {
+            "ok": True,
+            "review_record": {"findings": []},
+            "lappi_first_pass": {
+                "status": "escalated",
+                "reading": "unavailable",
+                "decision": "escalate",
+                "escalated": True,
+                "escalation_reason": "unavailable:socket_not_found",
+                "latency_ms": 1,
+            },
+        },
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=defective_case,
+        rc=11,
+    )
+    assert rec_unavail["status"] == "infra_error"
+    assert rec_unavail["stop_reason"].startswith("error:LappiUnavailable")
+
+    rec_deadline = _invoke(
+        {
+            "ok": True,
+            "review_record": {"findings": []},
+            "lappi_first_pass": {
+                "status": "escalated",
+                "reading": "unavailable",
+                "decision": "escalate",
+                "escalated": True,
+                "escalation_reason": "unavailable:deadline",
+                "latency_ms": 10000,
+            },
+        },
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=defective_case,
+        rc=11,
+    )
+    assert rec_deadline["status"] == "timeout"
+    assert rec_deadline["stop_reason"] == "wall_timeout"
+
+    # 6. not_run status fails closed with infra_error
+    rec_not_run = _invoke(
+        {
+            "ok": True,
+            "review_record": {"findings": []},
+            "lappi_first_pass": {
+                "status": "not_run",
+                "reading": "not_asked",
+                "decision": "escalate",
+                "escalated": True,
+                "escalation_reason": "lappi client not configured",
+                "latency_ms": 0,
+            },
+        },
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=defective_case,
+        rc=11,
+    )
+    assert rec_not_run["status"] == "infra_error"
+    assert rec_not_run["stop_reason"] == "error:LappiNotRun"
+
+    # 7. Non-review exit code (e.g. exit 1) records infra_error
+    rec_exit1 = _invoke(
+        {"ok": False},
+        arm="lappi_pr_first_pass",
+        lappi_mode="local-only",
+        case=defective_case,
+        rc=1,
+    )
+    assert rec_exit1["status"] == "infra_error"
+    assert rec_exit1["stop_reason"] == "error:ExitCode1"
+
+
+def test_summarize_arm_verifies_triage_only_lappi_pr_first_pass_with_zero_tp() -> None:
+    bench = _import_harness()
+    triage_rows = [
+        {
+            "arm": "lappi_pr_first_pass",
+            "execution_mode": "live",
+            "case_id": "rust-injected-1",
+            "rep": rep,
+            "status": "ok",
+            "stop_reason": "ok",
+            "errors": [],
+            "tokens_used": 1,
+            "tp": 0,
+            "fp": 0,
+            "fn": 1,
+            "severity_matches": 0,
+            "findings_count": 0,
+            "rejected_findings": 0,
+            "wall_clock_latency_s": 0.015 + rep * 0.001,
+            "cost_usd": 0.0,
+            "first_pass_escalated": True,
+            "first_pass_missed": False,
+        }
+        for rep in range(3)
+    ]
+    triage_sum = bench.summarize_arm("lappi_pr_first_pass", triage_rows, repeats=3, rng_seed=0, n_boot=100)
+    assert triage_sum["status"] == "verified"
+    assert triage_sum["metrics"]["first_pass_escalation_rate"]["median"] == 1.0
+    assert triage_sum["metrics"]["first_pass_miss_rate"]["median"] == 0.0
+
+    # Non-triage arm with 0 TP on defective corpus must still be marked unverified
+    plus_rows = [{**row, "arm": "lappi_pr_plus_manvi_full"} for row in triage_rows]
+    plus_sum = bench.summarize_arm("lappi_pr_plus_manvi_full", plus_rows, repeats=3, rng_seed=0, n_boot=100)
+    assert plus_sum["status"] == "unverified"
+    assert plus_sum["unverified_reason"] == "zero_true_positives_on_defective_corpus"
