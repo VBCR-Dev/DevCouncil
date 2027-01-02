@@ -23,7 +23,6 @@ Example:
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
 import hashlib
 import ipaddress
@@ -32,13 +31,11 @@ import math
 import os
 import random
 import re
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -76,11 +73,8 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CITATION_RE = re.compile(r"^([^:\s]+):(\d+)(?:-(\d+))?$")
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
-_LAPPI_DEFECT_CLASS_TASK = "code.defect_class"
-_LAPPI_DEFECT_CLASS_QUESTION = "What kind of change is this diff, and which lines does it touch?"
-_LAPPI_DEFECT_CLASS_OPTIONS = ["stub", "logic", "cosmetic", "clean"]
-_LAPPI_MAX_PAYLOAD_BYTES = 1_572_864
-_LAPPI_MAX_FILES_PER_RUN = 16
+_VALID_LAPPI_MODES = ("off", "local-only", "enforce")
+_LAPPI_MAX_TIMEOUT_S = 10
 _MEDIUM_MAJOR_CATEGORIES = {"style", "maintainability", "readability", "docs", "cleanup"}
 
 MIN_V3_REPO_FILES = 10
@@ -399,6 +393,7 @@ def _isolated_subprocess_env(
         "https_proxy",
         "all_proxy",
         "MANVI_PR_REVIEW_ALLOW_EGRESS",
+        "LAPPI_SOCKET",
     }
     env: dict[str, str] = {}
     for key, val in os.environ.items():
@@ -1312,6 +1307,8 @@ def _run_live_manvi(
     manvi_provider: str = "local",
     no_devmap: bool = False,
     no_devcouncil: bool = False,
+    lappi_mode: str = "off",
+    lappi_socket: str | None = None,
     manvi_local_base_url: str = "http://127.0.0.1:8000/v1",
     manvi_local_model: str = "",
     manvi_local_context_window: int = 32768,
@@ -1321,6 +1318,21 @@ def _run_live_manvi(
 ) -> dict[str, Any]:
     """Invoke live `manvi review --json` inside an isolated sandbox with zero regex fallback."""
     t0 = time.perf_counter()
+    normalized_lappi_mode = str(lappi_mode or "off").strip().lower()
+    if normalized_lappi_mode not in _VALID_LAPPI_MODES:
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:InvalidLappiMode",
+            errors=[f"unsupported lappi_mode {lappi_mode!r}; expected one of {_VALID_LAPPI_MODES}"],
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    lappi_timeout_s = min(_LAPPI_MAX_TIMEOUT_S, max(1, int(math.ceil(timeout_s))))
     cmd = [
         manvi_bin,
         "review",
@@ -1333,6 +1345,10 @@ def _run_live_manvi(
         "--json",
         "--timeout",
         f"{max(1, int(math.ceil(timeout_s)))}s",
+        "--lappi-mode",
+        normalized_lappi_mode,
+        "--lappi-timeout",
+        f"{lappi_timeout_s}s",
     ]
     if no_devmap:
         cmd.append("--no-devmap")
@@ -1343,6 +1359,8 @@ def _run_live_manvi(
         "MANVI_PR_REVIEW_PROVIDER": manvi_provider,
         "MANVI_PR_REVIEW_ALLOW_EGRESS": "",
     }
+    if normalized_lappi_mode != "off" and lappi_socket and str(lappi_socket).strip():
+        extra_env["LAPPI_SOCKET"] = str(lappi_socket).strip()
     if str(manvi_provider or "").strip().lower() == "local":
         try:
             _, local_env = _write_manvi_local_config(
@@ -1446,7 +1464,118 @@ def _run_live_manvi(
             elapsed_s=elapsed_s,
         )
 
-    adapted, pre_rejected, pre_reasons, rejected_details = _adapt_manvi_findings_detailed(payload)
+    lappi_fields: dict[str, Any] = {}
+    if normalized_lappi_mode != "off":
+        raw_fp = payload.get("lappi_first_pass")
+        if not isinstance(raw_fp, dict):
+            err_rec = _make_error_record(
+                arm=arm,
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="infra_error",
+                stop_reason="error:MissingLappiFirstPass",
+                errors=["manvi review JSON output missing lappi_first_pass telemetry"],
+                elapsed_s=elapsed_s,
+            )
+            err_rec["first_pass_escalated"] = True
+            err_rec["first_pass_missed"] = False
+            return err_rec
+
+        fp_status = str(raw_fp.get("status") or "").strip().lower()
+        fp_reading = str(raw_fp.get("reading") or "").strip().lower()
+        fp_decision = str(raw_fp.get("decision") or "").strip().lower()
+        fp_escalated_raw = raw_fp.get("escalated")
+        fp_reason = str(raw_fp.get("escalation_reason") or "").strip()
+        try:
+            fp_latency_ms = int(raw_fp.get("latency_ms", 0) or 0)
+        except (TypeError, ValueError):
+            fp_latency_ms = 0
+
+        # Fail closed on missing/unrun/error/unavailable triage readings.
+        if fp_status in ("not_run", "skipped"):
+            err_rec = _make_error_record(
+                arm=arm,
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="infra_error",
+                stop_reason="error:LappiNotRun",
+                errors=[f"Lappi-PR first pass did not run (status={fp_status}, reason={fp_reason or fp_reading})"],
+                elapsed_s=elapsed_s,
+            )
+            err_rec["first_pass_escalated"] = True
+            err_rec["first_pass_missed"] = False
+            return err_rec
+
+        if fp_status == "error":
+            err_rec = _make_error_record(
+                arm=arm,
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="infra_error",
+                stop_reason="error:LappiError",
+                errors=[f"Lappi-PR first pass reported error (reading={fp_reading}, reason={fp_reason})"],
+                elapsed_s=elapsed_s,
+            )
+            err_rec["first_pass_escalated"] = True
+            err_rec["first_pass_missed"] = False
+            return err_rec
+
+        if fp_reading == "unavailable":
+            is_deadline = "deadline" in fp_reason.lower()
+            err_rec = _make_error_record(
+                arm=arm,
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="timeout" if is_deadline else "infra_error",
+                stop_reason="wall_timeout" if is_deadline else f"error:LappiUnavailable:{fp_reason or 'unavailable'}",
+                errors=[f"Lappi-PR unavailable: {fp_reason or 'unavailable'}"],
+                elapsed_s=elapsed_s,
+            )
+            err_rec["first_pass_escalated"] = True
+            err_rec["first_pass_missed"] = False
+            return err_rec
+
+        # Only a clean model_answered pass permits fast-pass; refusals, backend_failed,
+        # abstentions, and any non-pass outcome fail closed to escalated=True.
+        is_clean_pass = (
+            fp_status == "passed"
+            and fp_reading == "model_answered"
+            and fp_decision == "pass"
+            and fp_escalated_raw is False
+        )
+        escalated = not is_clean_pass
+        has_defects = len(case["ground_truth_defects"]) > 0
+        first_pass_missed = (not escalated) and has_defects
+        lappi_fields = {
+            "first_pass_escalated": escalated,
+            "first_pass_missed": first_pass_missed,
+            "lappi_first_pass": {
+                "status": fp_status,
+                "reading": fp_reading,
+                "decision": fp_decision or ("pass" if not escalated else "escalate"),
+                "escalated": escalated,
+                "escalation_reason": fp_reason,
+                "latency_ms": fp_latency_ms,
+            },
+        }
+
+    # `pr.triage.v1` has no span slot; local-only triage arm emits zero line-level findings.
+    if normalized_lappi_mode == "local-only":
+        adapted: list[dict[str, Any]] = []
+        pre_rejected = 0
+        pre_reasons: list[str] = []
+        rejected_details: list[dict[str, Any]] = []
+    else:
+        adapted, pre_rejected, pre_reasons, rejected_details = _adapt_manvi_findings_detailed(payload)
+
     scored = score_pr_findings(adapted, case["ground_truth_defects"])
     scored["rejected_findings"] += pre_rejected
     scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
@@ -1483,6 +1612,7 @@ def _run_live_manvi(
         "raw_findings_count": len(adapted) + pre_rejected,
         "findings_count": len(adapted),
         "rejected_finding_details": rejected_details,
+        **lappi_fields,
         **scored,
     }
 
@@ -1667,300 +1797,6 @@ def _run_live_prgate(
         "rejected_finding_details": rejected_details,
         **scored,
     }
-
-
-def _split_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
-    """Split unified diff into per-file sections formatted as `file: <path>\\n\\n<hunks>`."""
-    sections: list[tuple[str, list[str]]] = []
-    current_path: str | None = None
-    current_lines: list[str] = []
-
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            if current_path is not None:
-                sections.append((current_path, current_lines))
-            current_path = None
-            current_lines = []
-            continue
-        if line.startswith("+++ b/"):
-            current_path = line[6:].strip()
-            continue
-        if current_path is not None and (
-            line.startswith("@@ ") or line.startswith("+") or line.startswith("-") or line.startswith(" ")
-        ):
-            current_lines.append(line)
-
-    if current_path is not None:
-        sections.append((current_path, current_lines))
-
-    out: list[tuple[str, str]] = []
-    for path, lines in sections[:_LAPPI_MAX_FILES_PER_RUN]:
-        if lines:
-            out.append((path, f"file: {path}\n\n" + "\n".join(lines) + "\n"))
-    return out
-
-
-def _query_lappi_socket(
-    socket_path: str,
-    file_path: str,
-    context_text: str,
-    timeout_s: float,
-) -> tuple[str, dict[str, Any]]:
-    """Send one `code.defect_class` JSON-line request over the external Lappi Unix socket.
-
-    Matches `DevCouncil/backend/go_orchestrator/devcouncil/lappi/request.go` and `client.go`.
-    Returns (reading, details) where reading is one of:
-      model_answered | model_abstained | request_refused | backend_failed | unavailable
-    """
-    if not socket_path or not os.path.exists(socket_path):
-        return "unavailable", {"kind": "socket_not_found"}
-
-    ctx_bytes = context_text.encode("utf-8")
-    req_obj = {
-        "schema_version": 1,
-        "task": _LAPPI_DEFECT_CLASS_TASK,
-        "context_b64": base64.b64encode(ctx_bytes).decode("ascii"),
-        "context_len": len(ctx_bytes),
-        "question": _LAPPI_DEFECT_CLASS_QUESTION,
-        "slots": [
-            {"name": "defect_class", "type": "choice", "options": list(_LAPPI_DEFECT_CLASS_OPTIONS)},
-            {"name": "defect_span", "type": "span"},
-        ],
-        "route": "generic",
-        "example_id": f"devcouncil:{_LAPPI_DEFECT_CLASS_TASK}:{uuid.uuid4().hex}",
-        "metadata": {},
-    }
-    raw_req = (json.dumps(req_obj) + "\n").encode("utf-8")
-    if len(raw_req) > _LAPPI_MAX_PAYLOAD_BYTES:
-        return "unavailable", {"kind": "request_over_cap"}
-
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(min(max(0.1, timeout_s), 10.0))
-    try:
-        sock.connect(socket_path)
-        sock.sendall(raw_req)
-        buf = bytearray()
-        while not buf.endswith(b"\n"):
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > _LAPPI_MAX_PAYLOAD_BYTES:
-                return "unavailable", {"kind": "reply_over_cap"}
-    except socket.timeout:
-        return "unavailable", {"kind": "deadline"}
-    except ConnectionRefusedError:
-        return "unavailable", {"kind": "connect_refused"}
-    except OSError:
-        return "unavailable", {"kind": "connect_refused"}
-    finally:
-        sock.close()
-
-    if not buf:
-        return "unavailable", {"kind": "closed_without_reply"}
-    try:
-        reply = json.loads(buf.decode("utf-8"))
-        if not isinstance(reply, dict):
-            return "unavailable", {"kind": "reply_unparseable"}
-    except ValueError:
-        return "unavailable", {"kind": "reply_unparseable"}
-
-    status = str(reply.get("status") or "").lower()
-    if status == "refused":
-        return "request_refused", {"kind": str(reply.get("kind") or "refused")}
-    if status == "error":
-        return "backend_failed", {"kind": str(reply.get("kind") or "error")}
-    if status != "ok":
-        return "unavailable", {"kind": "reply_unparseable"}
-
-    slots = reply.get("slots") if isinstance(reply.get("slots"), dict) else {}
-    dc_slot = slots.get("defect_class") if isinstance(slots.get("defect_class"), dict) else {}
-    if dc_slot.get("degraded") or dc_slot.get("noul") or dc_slot.get("value") is None:
-        return "model_abstained", {"slots": slots, "backend": reply.get("backend", "")}
-    return "model_answered", {"slots": slots, "backend": reply.get("backend", ""), "file": file_path}
-
-
-def _run_live_lappi_first_pass(
-    arm: str,
-    lappi_socket: str,
-    case: dict[str, Any],
-    diff_text: str,
-    rep: int,
-    rng_seed: int,
-    timeout_s: float,
-) -> tuple[dict[str, Any], bool]:
-    """Run external Lappi-PR first-pass decision contract over diff sections.
-
-    Returns (record, escalated). Never re-implements the decision model in-repo.
-    """
-    t0 = time.perf_counter()
-    sections = _split_diff_by_file(diff_text)
-    if not sections:
-        elapsed_s = time.perf_counter() - t0
-        return (
-            _make_error_record(
-                arm=arm,
-                execution_mode="live",
-                case=case,
-                rep=rep,
-                rng_seed=rng_seed,
-                status="infra_error",
-                stop_reason="error:EmptyDiff",
-                errors=["No diff sections found for Lappi-PR"],
-                elapsed_s=elapsed_s,
-            ),
-            False,
-        )
-
-    added_by_file: dict[str, list[tuple[int, str]]] = {}
-    for fpath, lineno, text in parse_added_lines(diff_text):
-        added_by_file.setdefault(fpath, []).append((lineno, text))
-
-    escalated = False
-    findings: list[dict[str, Any]] = []
-    for fpath, ctx_text in sections:
-        reading, details = _query_lappi_socket(lappi_socket, fpath, ctx_text, timeout_s=timeout_s)
-        if reading in ("unavailable", "backend_failed", "request_refused"):
-            elapsed_s = time.perf_counter() - t0
-            kind = details.get("kind", reading)
-            status = "timeout" if kind == "deadline" else "infra_error"
-            stop_reason = "wall_timeout" if kind == "deadline" else f"error:LappiUnavailable:{kind}"
-            return (
-                _make_error_record(
-                    arm=arm,
-                    execution_mode="live",
-                    case=case,
-                    rep=rep,
-                    rng_seed=rng_seed,
-                    status=status,
-                    stop_reason=stop_reason,
-                    errors=[f"Lappi-PR {reading}: {kind}"],
-                    elapsed_s=elapsed_s,
-                ),
-                False,
-            )
-        if reading == "model_abstained":
-            escalated = True
-            continue
-
-        slots = details.get("slots", {})
-        dc_slot = slots.get("defect_class", {})
-        defect_class = str(dc_slot.get("value") or "").lower()
-        if defect_class != "clean":
-            escalated = True
-            span_slot = slots.get("defect_span", {})
-            span_val = span_slot.get("value") if isinstance(span_slot, dict) else None
-            file_added = added_by_file.get(fpath, [])
-            if isinstance(span_val, dict) and isinstance(span_val.get("start_line"), int) and span_val["start_line"] >= 1:
-                start_line = int(span_val["start_line"])
-                end_line = int(span_val.get("end_line") or start_line)
-                snippet = next((txt for ln, txt in file_added if ln == start_line), None)
-                if not snippet and file_added:
-                    start_line = file_added[0][0]
-                    end_line = max(end_line, start_line)
-                    snippet = file_added[0][1]
-            elif file_added:
-                start_line = file_added[0][0]
-                end_line = start_line
-                snippet = file_added[0][1]
-            else:
-                start_line, end_line, snippet = 1, 1, f"lappi defect_class={defect_class}"
-            findings.append(
-                {
-                    "file": fpath,
-                    "line": start_line,
-                    "end_line": max(start_line, end_line),
-                    "severity": "high" if defect_class == "logic" else "medium",
-                    "bug_class": defect_class,
-                    "evidence_snippet": (snippet or f"lappi:{defect_class}").strip(),
-                }
-            )
-
-    elapsed_s = time.perf_counter() - t0
-    has_defects = len(case["ground_truth_defects"]) > 0
-    first_pass_missed = (not escalated) and has_defects
-    scored = score_pr_findings(findings, case["ground_truth_defects"])
-
-    rec = {
-        "arm": arm,
-        "execution_mode": "live",
-        "case_id": case["id"],
-        "language": case["language"],
-        "category": case["category"],
-        "rep": rep,
-        "seed": rng_seed + rep,
-        "status": "ok",
-        "stop_reason": "ok",
-        "errors": [],
-        "tokens_used": max(1, len(diff_text) // 4),
-        "wall_clock_latency_s": round(elapsed_s, 6),
-        "cost_usd": 0.0,
-        "findings_count": len(findings),
-        "first_pass_escalated": escalated,
-        "first_pass_missed": first_pass_missed,
-        **scored,
-    }
-    return rec, escalated
-
-
-def _run_live_lappi_plus_manvi(
-    lappi_socket: str,
-    manvi_bin: str,
-    worktree_dir: Path,
-    case: dict[str, Any],
-    diff_text: str,
-    rep: int,
-    rng_seed: int,
-    timeout_s: float,
-    sandbox_home: Path,
-    manvi_provider: str = "local",
-    manvi_local_base_url: str = "http://127.0.0.1:8000/v1",
-    manvi_local_model: str = "",
-    manvi_local_context_window: int = 32768,
-    devmap_bin: str | None = None,
-    dcverify_bin: str | None = None,
-    devcouncil_bin: str | None = None,
-) -> dict[str, Any]:
-    """Run Lappi-PR first pass; escalate to live `manvi_full` only when Lappi does not clear the PR."""
-    lappi_rec, escalated = _run_live_lappi_first_pass(
-        arm="lappi_pr_plus_manvi_full",
-        lappi_socket=lappi_socket,
-        case=case,
-        diff_text=diff_text,
-        rep=rep,
-        rng_seed=rng_seed,
-        timeout_s=timeout_s,
-    )
-    if lappi_rec["status"] != "ok":
-        return lappi_rec
-
-    if not escalated:
-        # Short-circuited as clean by Lappi-PR; 0 findings emitted, any real defects are FN + first-pass miss.
-        return lappi_rec
-
-    manvi_rec = _run_live_manvi(
-        arm="lappi_pr_plus_manvi_full",
-        manvi_bin=manvi_bin,
-        worktree_dir=worktree_dir,
-        case=case,
-        rep=rep,
-        rng_seed=rng_seed,
-        timeout_s=timeout_s,
-        sandbox_home=sandbox_home,
-        manvi_provider=manvi_provider,
-        manvi_local_base_url=manvi_local_base_url,
-        manvi_local_model=manvi_local_model,
-        manvi_local_context_window=manvi_local_context_window,
-        devmap_bin=devmap_bin,
-        dcverify_bin=dcverify_bin,
-        devcouncil_bin=devcouncil_bin,
-    )
-    manvi_rec["wall_clock_latency_s"] = round(
-        float(lappi_rec["wall_clock_latency_s"]) + float(manvi_rec["wall_clock_latency_s"]), 6
-    )
-    manvi_rec["first_pass_escalated"] = True
-    manvi_rec["first_pass_missed"] = False
-    return manvi_rec
 
 
 def _run_live_dcverify(
@@ -2411,7 +2247,13 @@ def summarize_arm(
         )
     if total_emitted > 0 and total_accepted == 0:
         validity_failures.append("all_findings_rejected")
-    if (total_tp + total_fn) > 0 and total_tp == 0:
+    is_triage_only = arm == "lappi_pr_first_pass"
+    has_valid_triage_metrics = (
+        len(rep_escalation) == len(by_rep)
+        and len(rep_miss_rate) == len(by_rep)
+        and len(rep_escalation) > 0
+    )
+    if (total_tp + total_fn) > 0 and total_tp == 0 and not (is_triage_only and has_valid_triage_metrics):
         validity_failures.append("zero_true_positives_on_defective_corpus")
 
     if degraded_list:
@@ -2691,6 +2533,7 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=False,
             no_devcouncil=False,
+            lappi_mode="off",
             manvi_local_base_url=args.manvi_local_base_url,
             manvi_local_model=args.manvi_local_model,
             manvi_local_context_window=args.manvi_local_context_window,
@@ -2711,6 +2554,7 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=True,
             no_devcouncil=False,
+            lappi_mode="off",
             manvi_local_base_url=args.manvi_local_base_url,
             manvi_local_model=args.manvi_local_model,
             manvi_local_context_window=args.manvi_local_context_window,
@@ -2731,6 +2575,7 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=False,
             no_devcouncil=True,
+            lappi_mode="off",
             manvi_local_base_url=args.manvi_local_base_url,
             manvi_local_model=args.manvi_local_model,
             manvi_local_context_window=args.manvi_local_context_window,
@@ -2751,6 +2596,7 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=True,
             no_devcouncil=True,
+            lappi_mode="off",
             manvi_local_base_url=args.manvi_local_base_url,
             manvi_local_model=args.manvi_local_model,
             manvi_local_context_window=args.manvi_local_context_window,
@@ -2782,28 +2628,42 @@ def _dispatch_live_arm(
             sandbox_home=sandbox_home,
         )
     if arm == "lappi_pr_first_pass":
-        rec, _ = _run_live_lappi_first_pass(
+        return _run_live_manvi(
             arm=arm,
-            lappi_socket=args.lappi_socket,
-            case=case,
-            diff_text=diff_text,
-            rep=rep,
-            rng_seed=args.seed,
-            timeout_s=args.timeout,
-        )
-        return rec
-    if arm == "lappi_pr_plus_manvi_full":
-        return _run_live_lappi_plus_manvi(
-            lappi_socket=args.lappi_socket,
             manvi_bin=args.manvi_bin,
             worktree_dir=worktree_dir,
             case=case,
-            diff_text=diff_text,
             rep=rep,
             rng_seed=args.seed,
             timeout_s=args.timeout,
             sandbox_home=sandbox_home,
             manvi_provider=args.manvi_provider,
+            no_devmap=False,
+            no_devcouncil=False,
+            lappi_mode="local-only",
+            lappi_socket=args.lappi_socket,
+            manvi_local_base_url=args.manvi_local_base_url,
+            manvi_local_model=args.manvi_local_model,
+            manvi_local_context_window=args.manvi_local_context_window,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+        )
+    if arm == "lappi_pr_plus_manvi_full":
+        return _run_live_manvi(
+            arm=arm,
+            manvi_bin=args.manvi_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            manvi_provider=args.manvi_provider,
+            no_devmap=False,
+            no_devcouncil=False,
+            lappi_mode="enforce",
+            lappi_socket=args.lappi_socket,
             manvi_local_base_url=args.manvi_local_base_url,
             manvi_local_model=args.manvi_local_model,
             manvi_local_context_window=args.manvi_local_context_window,
