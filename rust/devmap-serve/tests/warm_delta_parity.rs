@@ -924,3 +924,137 @@ fn warm_delta_scoped_persist_o_affected_measure_and_full_query_parity() {
 
     let _ = fs::remove_dir_all(&cold_dir);
 }
+
+/// Edits to one file that change what an *unedited* file resolves to, over the
+/// facts schema 162 and epoch 54 added: Go package function variables, build
+/// variants of values and struct-literal keys, C header prototypes reached
+/// through another header, and Rust factory and wrapper return types. Each step
+/// must leave what a cold build of the same tree writes.
+#[test]
+fn warm_delta_parity_when_a_declaration_moves_under_an_unedited_caller() {
+    let ws = ParityWorkspace::new("declaration-moves");
+    for (path, body) in [
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        (
+            "hook/hook.go",
+            "package hook\n\nfunc first() bool { return true }\n\nfunc second() bool { return false }\n\nvar Current func() bool = first\n",
+        ),
+        (
+            "hook/use.go",
+            "package hook\n\nfunc Use() bool { return Current() }\n",
+        ),
+        (
+            "hook/flags_unix.go",
+            "//go:build unix\n\npackage hook\n\nconst flags = 1\n",
+        ),
+        (
+            "hook/flags_other.go",
+            "//go:build !unix\n\npackage hook\n\nconst flags = 0\n",
+        ),
+        (
+            "hook/open.go",
+            "package hook\n\nfunc Open() int { return flags }\n",
+        ),
+        (
+            "hook/command.go",
+            "package hook\n\ntype Command struct {\n\trun func() bool\n}\n",
+        ),
+        (
+            "hook/table.go",
+            "package hook\n\nvar table = []Command{{run: first}}\n",
+        ),
+        ("c/api.h", "int start(int x);\n"),
+        ("c/all.h", "#include \"api.h\"\n"),
+        (
+            "c/impl.c",
+            "#include \"all.h\"\nint start(int x) { return x; }\n",
+        ),
+        (
+            "c/main.c",
+            "#include \"all.h\"\nint main(void) { return start(1); }\n",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod caller;\npub mod factory;\npub mod types;\n",
+        ),
+        (
+            "src/types.rs",
+            "pub struct Alpha;\nimpl Alpha {\n    pub fn go(&self) {}\n}\npub struct Beta;\nimpl Beta {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/factory.rs",
+            "use crate::types::{Alpha, Beta};\nuse std::sync::Mutex;\npub fn make() -> Mutex<Alpha> {\n    todo!()\n}\npub fn pair() -> (Alpha, Beta) {\n    todo!()\n}\n",
+        ),
+        (
+            "src/caller.rs",
+            "pub fn run() {\n    crate::factory::make().lock().unwrap().go();\n    let (left, _right) = crate::factory::pair();\n    left.go();\n}\n",
+        ),
+    ] {
+        ws.write(path, body);
+    }
+    let daemon = ws.daemon();
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    ws.assert_cold_parity("declaration-moves-cold");
+
+    let reaches =
+        |source: &str, target_symbol: &str| {
+            ws.store().latest_edges(0.0).unwrap().iter().any(|edge| {
+                edge.source_file == source && edge.target_symbol.ends_with(target_symbol)
+            })
+        };
+    assert!(reaches("hook/use.go", "::first"));
+    assert!(reaches("hook/table.go", "::Command.run"));
+    assert!(reaches("c/main.c", "c/impl.c::start"));
+    assert!(reaches("src/caller.rs", "::Alpha.go"));
+
+    for (label, path, body) in [
+        (
+            "go-var-initializer",
+            "hook/hook.go",
+            "package hook\n\nfunc first() bool { return true }\n\nfunc second() bool { return false }\n\nvar Current func() bool = second\n",
+        ),
+        (
+            "go-variant-loses-its-constraint",
+            "hook/flags_other.go",
+            "package hook\n\nconst other = 0\n",
+        ),
+        (
+            "go-struct-field-renamed",
+            "hook/command.go",
+            "package hook\n\ntype Command struct {\n\texec func() bool\n}\n",
+        ),
+        (
+            "c-prototype-edited",
+            "c/api.h",
+            "/* moved */\nint start(unsigned x);\n",
+        ),
+        ("c-include-removed", "c/all.h", "int unrelated(void);\n"),
+        (
+            "rust-return-types",
+            "src/factory.rs",
+            "use crate::types::{Alpha, Beta};\nuse std::sync::Mutex;\npub fn make() -> Mutex<Beta> {\n    todo!()\n}\npub fn pair() -> (Beta, Alpha) {\n    todo!()\n}\n",
+        ),
+    ] {
+        ws.write(path, body);
+        daemon
+            .run_incremental_build(DaemonBuildRequest { full: false })
+            .unwrap();
+        ws.assert_cold_parity(label);
+    }
+    assert!(reaches("hook/use.go", "::second"));
+    assert!(!reaches("hook/use.go", "::first"));
+    assert!(reaches("src/caller.rs", "::Beta.go"));
+    assert!(!reaches("src/caller.rs", "::Alpha.go"));
+
+    ws.remove("c/api.h");
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: false })
+        .unwrap();
+    ws.assert_cold_parity("c-header-deleted");
+}

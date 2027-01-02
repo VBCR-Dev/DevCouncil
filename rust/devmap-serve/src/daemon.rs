@@ -3082,10 +3082,12 @@ impl Daemon {
             && deleted_paths.is_empty()
             && !is_full_write_scope
             && self.store.digests_account_for_live_rows()?;
+        // Stated for every write, so neither can describe an earlier one.
+        self.store
+            .set_trust_affected_resolution_scope(use_scoped_write);
+        self.store.set_scoped_resolution_slice(use_scoped_write);
         let (generation_id, _) =
             if let (true, Some(sw)) = (use_scoped_write, warm_delta_scoped_write) {
-                self.store.set_trust_affected_resolution_scope(true);
-                self.store.set_scoped_resolution_slice(true);
                 self.store.save_generation_timed_with_policy(
                     &sw.extractions,
                     &sw.resolution,
@@ -3678,10 +3680,12 @@ impl Daemon {
             && !full_scope
             && deleted_paths.is_empty()
             && self.store.digests_account_for_live_rows()?;
+        // Stated for every write, so neither can describe an earlier one.
+        self.store
+            .set_trust_affected_resolution_scope(use_scoped_write);
+        self.store.set_scoped_resolution_slice(use_scoped_write);
         let (generation_id, _) =
             if let (true, Some(sw)) = (use_scoped_write, warm_delta_scoped_write) {
-                self.store.set_trust_affected_resolution_scope(true);
-                self.store.set_scoped_resolution_slice(true);
                 self.store.save_generation_timed_with_policy(
                     &sw.extractions,
                     &sw.resolution,

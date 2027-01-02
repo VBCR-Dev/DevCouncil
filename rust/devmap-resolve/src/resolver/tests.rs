@@ -806,6 +806,7 @@ impl App {\n\
     )];
     let (resolver, _) = index_and_resolve(&extractions);
     let scope = Some("src/lib.rs::App.run");
+    let site = super::rust_site_scope::Site::of(0);
 
     // self.pool().lock().unwrap_or_else(..) -> Store
     let chain = ReceiverChain::value_chain(vec![
@@ -815,7 +816,7 @@ impl App {\n\
         step(ReceiverChainStepKind::MethodCall, "unwrap_or_else"),
     ]);
     assert_eq!(
-        resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+        resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None, site),
         Some(ChainReceiverOutcome::Resolved("Store".to_string()))
     );
 
@@ -827,7 +828,7 @@ impl App {\n\
         step(ReceiverChainStepKind::MethodCall, "expect"),
     ]);
     assert_eq!(
-        resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+        resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None, site),
         Some(ChainReceiverOutcome::Resolved("Store".to_string()))
     );
 
@@ -840,7 +841,7 @@ impl App {\n\
     ]);
     assert!(
         matches!(
-            resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+            resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None, site),
             Some(ChainReceiverOutcome::UninferredHop {
                 last_type: Some(ref ty),
                 ref failed_step,
@@ -870,7 +871,7 @@ impl App {\n\
     ]);
     assert!(
         matches!(
-            shadowed_resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+            shadowed_resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None, site),
             Some(ChainReceiverOutcome::UninferredHop {
                 last_type: Some(ref ty),
                 ref failed_step,

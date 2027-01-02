@@ -222,6 +222,16 @@ fn json_bytes(outcome: &Result<PayloadJson>) -> usize {
 #[cfg(feature = "parse")]
 pub(super) type PayloadSerializer = fn(&Extraction) -> Result<PayloadJson>;
 
+/// What the caller said about one write's `resolution`, taken off the handle as
+/// that write begins (`Store::set_trust_affected_resolution_scope`,
+/// `Store::set_scoped_resolution_slice`).
+#[cfg(feature = "parse")]
+#[derive(Clone, Copy)]
+struct ResolutionScopeHints {
+    trust_affected: bool,
+    slice_only: bool,
+}
+
 /// How a write serializes its fresh payloads. `default()` is production.
 #[cfg(feature = "parse")]
 pub(super) struct PayloadTuning {
@@ -1443,6 +1453,17 @@ impl Store {
         policy_rule_set: Option<&str>,
         staged: Option<&crate::payload_stage::PayloadStagingDb>,
     ) -> Result<(u32, WriteBreakdown)> {
+        // Taken before the first thing that can fail: a hint describes this
+        // call's `resolution`, and one a refused write left behind would be
+        // believed by the next write on a handle that outlives both.
+        let hints = ResolutionScopeHints {
+            trust_affected: self
+                .trust_affected_resolution_scope
+                .swap(false, std::sync::atomic::Ordering::AcqRel),
+            slice_only: self
+                .scoped_resolution_slice
+                .swap(false, std::sync::atomic::Ordering::AcqRel),
+        };
         if tuning.threads == 0 {
             return Err(refusal(
                 "payload serialization needs at least one thread to serialize on",
@@ -1506,6 +1527,7 @@ impl Store {
             excluded_by_policy,
             policy_rule_set,
             &unique_paths,
+            hints,
             staged,
             &mut spent,
         );
@@ -1608,6 +1630,7 @@ impl Store {
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
         unique_paths: &std::collections::BTreeSet<&str>,
+        hints: ResolutionScopeHints,
         staged: Option<&crate::payload_stage::PayloadStagingDb>,
         spent: &mut WriteBreakdown,
     ) -> Result<u32> {
@@ -2274,12 +2297,10 @@ impl Store {
         // verify both the DB live-row count and the in-memory `resolution.edges`
         // live-row count against `stored_edge_digests`. Any disagreement falls
         // back automatically to the full-workspace digest and comparison loop.
-        let trust_affected_resolution_scope = self
-            .trust_affected_resolution_scope
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
-        let scoped_resolution_slice = self
-            .scoped_resolution_slice
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let ResolutionScopeHints {
+            trust_affected: trust_affected_resolution_scope,
+            slice_only: scoped_resolution_slice,
+        } = hints;
         let can_try_scoped_digests =
             scope_by_digest && trust_affected_resolution_scope && stale_identity.is_empty();
         let mut scoped_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
