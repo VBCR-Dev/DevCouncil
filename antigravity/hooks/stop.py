@@ -71,6 +71,9 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
             "Hero Loop self-repair threshold (%d) reached. Permitting termination with logged gaps.",
             state.continuation_threshold,
         )
+        # The cap ends one repair loop, not verification: a later stop under the
+        # same lease starts a new budget and is verified again.
+        state.continuation_count = 0
         return StopHookResult(
             decision=StopDecision.ALLOW_STOP,
             reason=f"Self-repair continuation threshold ({state.continuation_threshold}) reached.",

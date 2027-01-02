@@ -1470,6 +1470,30 @@ def test_stop_hook_counts_real_failures_and_resets_on_pass_or_task_change():
     assert state.continuation_count == 0
 
 
+def test_stop_hook_verifies_again_after_the_threshold_was_reached():
+    state.task_id = "TASK-CAP-RESET"
+    state.lease_token = "tok-cap-reset"
+    state.continuation_threshold = 2
+
+    calls = 0
+
+    def handler(tool: str, args: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        return {"ok": True, "passed": False, "status": "blocked", "blocking_gaps": [{"id": "G1", "description": "gap"}]}
+
+    register_in_process_handler("devcouncil", handler)
+    decisions = [asyncio.run(stop_hook(StopArgs())).decision for _ in range(4)]
+    assert decisions == [
+        StopDecision.CONTINUE,
+        StopDecision.CONTINUE,
+        StopDecision.ALLOW_STOP,
+        StopDecision.CONTINUE,
+    ]
+    assert calls == 3
+    assert state.continuation_count == 1
+
+
 def test_stop_hook_continuation_count_resets_on_session_end():
     state.task_id = "TASK-END-RESET"
     state.lease_token = "tok-end-reset"
