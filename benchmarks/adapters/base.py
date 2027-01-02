@@ -121,6 +121,8 @@ def detect_repo_language(root: Path, explicit: str | None = None, def_file: str 
             "jsx": "javascript",
             "c++": "cpp",
             "rb": "ruby",
+            "kt": "kotlin",
+            "kts": "kotlin",
         }
         return alias_map.get(norm, norm)
 
@@ -138,6 +140,8 @@ def detect_repo_language(root: Path, explicit: str | None = None, def_file: str 
         ".cpp": "cpp",
         ".rb": "ruby",
         ".swift": "swift",
+        ".kt": "kotlin",
+        ".kts": "kotlin",
     }
     if def_file:
         ext = Path(def_file).suffix.lower()

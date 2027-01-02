@@ -26,12 +26,35 @@ _SEMGREP_LANG_MAP: dict[str, str] = {
     "cpp": "cpp",
     "ruby": "ruby",
     "swift": "swift",
+    "kotlin": "kotlin",
 }
+
+# Override Semgrep's built-in default.semgrepignore (which skips test/, tests/,
+# testsuite/, and *_test.go) during blast-radius scans while retaining non-test
+# build/dependency exclusions.
+_BLAST_SEMGREPIGNORE = "\n".join(
+    [
+        "node_modules/",
+        "build/",
+        "dist/",
+        "vendor/",
+        ".venv/",
+        "venv/",
+        "target/",
+        "__pycache__/",
+        ".git/",
+        "*.min.js",
+        ".DS_Store",
+        "",
+    ]
+)
 
 
 def _semgrep_lang(ctx: PeerContext) -> str:
     lang = detect_repo_language(ctx.root, explicit=ctx.language, def_file=ctx.def_file)
-    return _SEMGREP_LANG_MAP.get(lang, "python")
+    if lang not in _SEMGREP_LANG_MAP:
+        raise ValueError(f"Unsupported Semgrep language: {lang!r}")
+    return _SEMGREP_LANG_MAP[lang]
 
 
 def _semgrep_def_pattern(lang: str, symbol: str) -> str:
@@ -43,6 +66,8 @@ def _semgrep_def_pattern(lang: str, symbol: str) -> str:
         return f"fn {symbol}(...) {{ ... }}"
     if lang in ("typescript", "javascript"):
         return f"function {symbol}(...) {{ ... }}"
+    if lang == "kotlin":
+        return f"fun {symbol}(...) {{ ... }}"
     if lang == "ruby":
         return f"def {symbol}(...) ... end"
     return f"{symbol}(...)"
@@ -133,22 +158,57 @@ class SemgrepPlugin(PeerAdapterPlugin):
         *,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
+        import os
         import time
 
-        spec = self.blast_pattern_command(
-            PeerContext(
-                binary=ctx.binary,
-                root=ctx.root,
-                state=ctx.state,
-                project=ctx.project,
-                language=ctx.language,
-                def_file=def_file,
-            ),
-            symbol,
-        )
-        t0 = time.perf_counter()
-        proc = run_subprocess(spec.argv, ctx.root, self.env_overrides(ctx.state), timeout)
-        wall = time.perf_counter() - t0
+        try:
+            spec = self.blast_pattern_command(
+                PeerContext(
+                    binary=ctx.binary,
+                    root=ctx.root,
+                    state=ctx.state,
+                    project=ctx.project,
+                    language=ctx.language,
+                    def_file=def_file,
+                ),
+                symbol,
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "files": [],
+                "wall_s": 0.0,
+            }
+
+        semgrepignore_path = ctx.root / ".semgrepignore"
+        prior_symlink_target: str | None = None
+        prior_semgrepignore: bytes | None = None
+        had_semgrepignore = False
+        if semgrepignore_path.is_symlink():
+            had_semgrepignore = True
+            prior_symlink_target = os.readlink(semgrepignore_path)
+        elif semgrepignore_path.exists():
+            had_semgrepignore = True
+            prior_semgrepignore = semgrepignore_path.read_bytes()
+
+        try:
+            if prior_symlink_target is not None:
+                semgrepignore_path.unlink()
+            semgrepignore_path.write_text(_BLAST_SEMGREPIGNORE, encoding="utf-8")
+            t0 = time.perf_counter()
+            proc = run_subprocess(spec.argv, ctx.root, self.env_overrides(ctx.state), timeout)
+            wall = time.perf_counter() - t0
+        finally:
+            if had_semgrepignore:
+                if prior_symlink_target is not None:
+                    if semgrepignore_path.exists() or semgrepignore_path.is_symlink():
+                        semgrepignore_path.unlink()
+                    semgrepignore_path.symlink_to(prior_symlink_target)
+                elif prior_semgrepignore is not None:
+                    semgrepignore_path.write_bytes(prior_semgrepignore)
+            elif semgrepignore_path.exists() or semgrepignore_path.is_symlink():
+                semgrepignore_path.unlink()
         if proc.returncode != 0:
             return {
                 "ok": False,

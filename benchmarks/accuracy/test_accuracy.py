@@ -1801,6 +1801,70 @@ print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.l
         lsp_line = next(line for line in ra.render_report(summary).splitlines() if line.startswith("| LSP"))
         self.assertIn("0.0%", lsp_line)
 
+    def test_semgrep_kotlin_detection_and_semgrepignore_lifecycle(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            (wt / "src").mkdir(parents=True)
+            (wt / "test").mkdir(parents=True)
+            (wt / "src" / "Lib.kt").write_text("fun target() {}\n", encoding="utf-8")
+            (wt / "test" / "LibTest.kt").write_text("fun testTarget() { target() }\n", encoding="utf-8")
+
+            fake_semgrep = root / "fake-semgrep"
+            fake_semgrep.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "rule = json.load(open(args[args.index('--config') + 1]))['rules'][0]\n"
+                "if rule['languages'] != ['kotlin']:\n"
+                "    print(f'unexpected languages: {rule[\"languages\"]}', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "ig = pathlib.Path('.semgrepignore')\n"
+                "if not ig.is_file():\n"
+                "    print('missing temporary .semgrepignore', file=sys.stderr)\n"
+                "    sys.exit(3)\n"
+                "ig_lines = {l.strip() for l in ig.read_text(encoding='utf-8').splitlines() if l.strip()}\n"
+                "if 'node_modules/' not in ig_lines or 'test/' in ig_lines or 'tests/' in ig_lines:\n"
+                "    print(f'bad .semgrepignore: {sorted(ig_lines)}', file=sys.stderr)\n"
+                "    sys.exit(4)\n"
+                "print(json.dumps({'results': [{'path': 'test/LibTest.kt'}], 'errors': []}))\n",
+                encoding="utf-8",
+            )
+            fake_semgrep.chmod(0o755)
+
+            sg = ra.PEER_ADAPTER_REGISTRY["semgrep"]
+            res = ra.run_peer_blast_adapter(sg, fake_semgrep, wt, root / "st-kt", "p", "target", "src/Lib.kt")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["files"], ["test/LibTest.kt"])
+            self.assertFalse((wt / ".semgrepignore").exists())
+
+            # Unmapped language returns ok=False with a clear error message.
+            bad_res = ra.run_peer_blast_adapter(
+                sg, fake_semgrep, wt, root / "st-bad", "p", "target", "Main.hs", language="haskell"
+            )
+            self.assertFalse(bad_res["ok"])
+            self.assertIn("haskell", bad_res["error"])
+
+            # Pre-existing .semgrepignore is restored even when semgrep times out.
+            prior = "# keep me\ncustom_dir/\n"
+            (wt / ".semgrepignore").write_text(prior, encoding="utf-8")
+            slow_semgrep = root / "slow-semgrep"
+            slow_semgrep.write_text(
+                "#!/usr/bin/env python3\n"
+                "import time\n"
+                "time.sleep(5)\n",
+                encoding="utf-8",
+            )
+            slow_semgrep.chmod(0o755)
+            timeout_res = ra.run_peer_blast_adapter(
+                sg, slow_semgrep, wt, root / "st-to", "p", "target", "src/Lib.kt", timeout=0.2
+            )
+            self.assertFalse(timeout_res["ok"])
+            self.assertIn("timeout", timeout_res["error"])
+            self.assertEqual((wt / ".semgrepignore").read_text(encoding="utf-8"), prior)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ from adapters import (
     PeerContext,
     accuracy_registry,
     competition_registry,
+    detect_repo_language,
     discover_plugins,
     get_plugin,
     run_preflight,
@@ -139,6 +141,7 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
             ("go", "func target("),
             ("rust", "fn target("),
             ("typescript", "function target("),
+            ("kotlin", "fun target("),
         ):
             ctx = PeerContext(binary="/bin/semgrep", root=root, state=state, project="p", language=lang)
             cmd = plugin.search(ctx, "target")
@@ -154,6 +157,109 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
             self.assertEqual(rule["languages"], [lang])
             # A method call is a call too: `x.target()` was missed by `target(...)` alone.
             self.assertEqual([p["pattern"] for p in rule["pattern-either"]], ["target(...)", "$RECEIVER.target(...)"])
+
+    def test_detect_repo_language_supports_kotlin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(detect_repo_language(root, explicit="kt"), "kotlin")
+            self.assertEqual(detect_repo_language(root, explicit="kts"), "kotlin")
+            self.assertEqual(detect_repo_language(root, explicit="kotlin"), "kotlin")
+            self.assertEqual(detect_repo_language(root, def_file="src/Main.kt"), "kotlin")
+            self.assertEqual(detect_repo_language(root, def_file="build.gradle.kts"), "kotlin")
+
+            (root / "src").mkdir()
+            (root / "src" / "App.kt").write_text("fun main() {}\n", encoding="utf-8")
+            (root / "settings.gradle.kts").write_text("rootProject.name = \"demo\"\n", encoding="utf-8")
+            self.assertEqual(detect_repo_language(root), "kotlin")
+
+    def test_semgrep_fails_fast_on_unmapped_language(self) -> None:
+        plugin = get_plugin("semgrep")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state = Path(tmp) / "state"
+            root.mkdir()
+            state.mkdir()
+            ctx = PeerContext(binary="/bin/semgrep", root=root, state=state, project="p", language="haskell")
+
+            with self.assertRaises(ValueError) as search_exc:
+                plugin.search_command(ctx, "target")
+            self.assertIn("haskell", str(search_exc.exception))
+
+            with self.assertRaises(ValueError) as blast_exc:
+                plugin.blast_pattern_command(ctx, "target")
+            self.assertIn("haskell", str(blast_exc.exception))
+
+            called = False
+
+            def _should_not_run(*_args, **_kwargs):
+                nonlocal called
+                called = True
+                raise AssertionError("run_subprocess must not be called for unmapped language")
+
+            res = plugin.execute_blast_callers(ctx, "target", "Main.hs", _should_not_run)
+            self.assertFalse(called)
+            self.assertFalse(res["ok"])
+            self.assertIn("haskell", res["error"])
+            self.assertEqual(res["files"], [])
+            self.assertFalse((root / ".semgrepignore").exists())
+
+    def test_semgrep_execute_blast_callers_manages_temporary_semgrepignore(self) -> None:
+        plugin = get_plugin("semgrep")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state = Path(tmp) / "state"
+            root.mkdir()
+            state.mkdir()
+            ctx = PeerContext(binary="/bin/semgrep", root=root, state=state, project="p")
+            ignore_file = root / ".semgrepignore"
+
+            # 1. Creates temporary .semgrepignore without test exclusions and removes it afterwards.
+            observed_ignore: list[str] = []
+
+            def _run_ok(argv, cwd, env, timeout):
+                self.assertTrue(ignore_file.is_file())
+                observed_ignore.append(ignore_file.read_text(encoding="utf-8"))
+                return subprocess.CompletedProcess(
+                    args=argv,
+                    returncode=0,
+                    stdout=json.dumps({"results": [{"path": "test/CallerTest.kt"}], "errors": []}),
+                    stderr="",
+                )
+
+            res = plugin.execute_blast_callers(ctx, "target", "src/Lib.kt", _run_ok)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["files"], ["test/CallerTest.kt"])
+            self.assertFalse(ignore_file.exists())
+            lines = {line.strip() for line in observed_ignore[0].splitlines() if line.strip()}
+            for expected in ("node_modules/", "build/", "dist/", "vendor/"):
+                self.assertIn(expected, lines)
+            for forbidden in ("test/", "tests/", "testsuite/", "*_test.go"):
+                self.assertNotIn(forbidden, lines)
+
+            # 2. Restores pre-existing .semgrepignore on normal exit, non-zero exit, and TimeoutExpired.
+            original_content = "# custom repo ignore\nfoo/\n"
+            ignore_file.write_text(original_content, encoding="utf-8")
+
+            res_ok = plugin.execute_blast_callers(ctx, "target", "src/Lib.kt", _run_ok)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(ignore_file.read_text(encoding="utf-8"), original_content)
+
+            def _run_fail(argv, cwd, env, timeout):
+                self.assertNotEqual(ignore_file.read_text(encoding="utf-8"), original_content)
+                return subprocess.CompletedProcess(args=argv, returncode=2, stdout="", stderr="scan failed")
+
+            res_fail = plugin.execute_blast_callers(ctx, "target", "src/Lib.kt", _run_fail)
+            self.assertFalse(res_fail["ok"])
+            self.assertIn("scan failed", res_fail["error"])
+            self.assertEqual(ignore_file.read_text(encoding="utf-8"), original_content)
+
+            def _run_timeout(argv, cwd, env, timeout):
+                self.assertNotEqual(ignore_file.read_text(encoding="utf-8"), original_content)
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                plugin.execute_blast_callers(ctx, "target", "src/Lib.kt", _run_timeout)
+            self.assertEqual(ignore_file.read_text(encoding="utf-8"), original_content)
 
     def test_aider_uses_show_repo_map_and_marks_callers_unsupported(self) -> None:
         plugin = get_plugin("aider")
