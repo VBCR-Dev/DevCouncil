@@ -28,8 +28,8 @@
     "gusset": {
       "repo": "bharathvbcr/gusset",
       "branch": "main",
-      "commit": "4bf426aeaa18a3f70908b87f7385835be553bd9a",
-      "pseudo_version": "v0.0.4-0.20261205023559-4bf426aeaa18"
+      "commit": "59e94bf95530413aeb048ce99368d1447650f7af",
+      "pseudo_version": "v0.0.4-0.20261231234008-59e94bf95530"
     }
   },
   "consumers": [

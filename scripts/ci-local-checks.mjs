@@ -173,13 +173,16 @@ export function goModLanguageFloorProblems(goMod, label = "backend/go_orchestrat
   const hasPatch = goVer[3] !== undefined;
   const patch = hasPatch ? Number(goVer[3]) : 0;
 
-  if (hasPatch && patch > 0) {
+  // Upstream gusset/go.mod requires `go 1.27.5`, so 1.27.5 is permitted as the
+  // language floor alongside `toolchain go1.27.5` (or no redundant toolchain).
+  const isAllowedRequiredFloor = major === 1 && minor === 27 && patch === 5;
+  if (hasPatch && patch > 0 && !isAllowedRequiredFloor) {
     errors.push(
       `${label}: 'go ${goDirective}' must not patch-pin the language floor; ` +
         `use 'go ${major}.${minor}.0' with 'toolchain go${goDirective}'`,
     );
   }
-  const requiresToolchain = major > 1 || (major === 1 && minor >= 27);
+  const requiresToolchain = (major > 1 || (major === 1 && minor >= 27)) && !isAllowedRequiredFloor;
   if (!toolchainDirective) {
     if (requiresToolchain) {
       errors.push(
@@ -202,7 +205,7 @@ export function goModLanguageFloorProblems(goMod, label = "backend/go_orchestrat
   const tcPatch = Number(tcVer[3]);
   if (tcMajor !== major || tcMinor !== minor) {
     errors.push(`${label}: 'toolchain ${toolchainDirective}' must match 'go ${major}.${minor}' minor series`);
-  } else if (tcPatch <= patch) {
+  } else if (isAllowedRequiredFloor ? tcPatch < patch : tcPatch <= patch) {
     errors.push(
       `${label}: 'toolchain ${toolchainDirective}' must be newer than 'go ${goDirective}' ` +
         `so 'go mod tidy' preserves both directives`,

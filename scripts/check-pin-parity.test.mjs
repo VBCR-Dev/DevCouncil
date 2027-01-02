@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { checkDevCouncilParity, validateManifest } from "./check-pin-parity.mjs";
+import { fileURLToPath } from "node:url";
+import { checkDevCouncilParity, checkGussetAbiParity, validateManifest } from "./check-pin-parity.mjs";
 
 function makeFixture(overrides = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-pin-parity-"));
@@ -146,5 +147,68 @@ describe("DevCouncil check-pin-parity", () => {
       },
     });
     assert.ok(errs.some((e) => e.includes("pseudo_version must end with -7a38ae6409e9")));
+  });
+
+  it("fails when GUSSET_ABI_VERSION disagrees with ExpectedAbiVersion or umbrella Cargo.lock", () => {
+    const dir = makeFixture();
+    const gussetDir = mkdtempSync(path.join(tmpdir(), "gusset-abi-mismatch-"));
+    try {
+      mkdirSync(path.join(gussetDir, "crates", "gusset", "src", "ffi"), { recursive: true });
+      writeFileSync(
+        path.join(gussetDir, "crates", "gusset", "src", "ffi", "mod.rs"),
+        "pub const GUSSET_ABI_VERSION: u32 = 2;\n",
+      );
+      writeFileSync(path.join(gussetDir, "gusset.go"), "const ExpectedAbiVersion = 3\n");
+      writeFileSync(path.join(gussetDir, "Cargo.toml"), '[workspace.package]\nversion = "0.1.0"\n');
+      mkdirSync(path.join(dir, "rust", "gusset-engine"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "gusset-engine", "Cargo.lock"),
+        '[[package]]\nname = "gusset"\nversion = "0.0.3"\n',
+      );
+
+      const res = checkGussetAbiParity({ root: dir, gussetDir });
+      assert.equal(res.ok, false);
+      assert.match(res.errors.join("\n"), /GUSSET_ABI_VERSION \(2\) != ExpectedAbiVersion \(3\)/);
+      assert.match(res.errors.join("\n"), /umbrella Cargo\.lock pins gusset 0\.0\.3 while gusset checkout is 0\.1\.0/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(gussetDir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes ABI parity when GUSSET_ABI_VERSION, ExpectedAbiVersion, and Cargo.lock agree on ABI v3", () => {
+    const dir = makeFixture();
+    const gussetDir = mkdtempSync(path.join(tmpdir(), "gusset-abi-match-"));
+    try {
+      mkdirSync(path.join(gussetDir, "crates", "gusset", "src", "ffi"), { recursive: true });
+      writeFileSync(
+        path.join(gussetDir, "crates", "gusset", "src", "ffi", "mod.rs"),
+        "pub const GUSSET_ABI_VERSION: u32 = 3;\n",
+      );
+      writeFileSync(path.join(gussetDir, "gusset.go"), "const ExpectedAbiVersion = 3\n");
+      writeFileSync(path.join(gussetDir, "Cargo.toml"), '[workspace.package]\nversion = "0.1.0"\n');
+      mkdirSync(path.join(dir, "rust", "gusset-engine"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "gusset-engine", "Cargo.lock"),
+        '[[package]]\nname = "gusset"\nversion = "0.1.0"\n',
+      );
+
+      const res = checkGussetAbiParity({ root: dir, gussetDir });
+      assert.equal(res.ok, true, res.errors.join("\n"));
+      assert.equal(res.rustAbi, 3);
+      assert.equal(res.goAbi, 3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(gussetDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Gusset ABI parity against the sibling gusset checkout when present", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const siblingGusset = path.resolve(repoRoot, "..", "gusset");
+    if (!existsSync(path.join(siblingGusset, "gusset.go"))) return;
+    const res = checkGussetAbiParity({ root: repoRoot, gussetDir: siblingGusset });
+    assert.equal(res.ok, true, res.errors.join("\n"));
+    assert.equal(res.rustAbi, res.goAbi);
   });
 });
