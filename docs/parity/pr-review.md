@@ -45,6 +45,8 @@ Committed dated v2 hermetic run artifact (2026-12-18):
 - Summary: `benchmarks/results/pr-review-2026-12-18/summary.json`
 - Records: `benchmarks/results/pr-review-2026-12-18/records.json`
 
+"Attested" below means that each Manvi record carries a PRReviewAttestation signature beside its version, commit and endpoint. The signature is not cryptographically verified here: treat it as a label on a run you trust, not as proof against an edited file.
+
 To gate a pipeline change inline against a provenance-attested baseline with paired deltas, integration lifts (`devmap`, `devcouncil`, `lappi_pr`), and percentile bootstrap 95% CIs (both `--baseline` and the standalone comparator fail closed on mismatched `schema_version`, `corpus_version`, `execution_mode`, provider, model, endpoint, or missing legacy provenance):
 
 ```bash
@@ -64,7 +66,7 @@ python3 benchmarks/compare_pr_review_runs.py \
   --candidate /path/to/new/summary.json
 ```
 
-Historical pre-provenance summaries (such as `benchmarks/results/pr-review-2026-12-18/summary.json` and `benchmarks/results/pr-review-2026-12-21-v3/summary.json`) are rejected by default because they lack signed model, endpoint, and binary commit provenance. Pass `--allow-legacy-baseline` explicitly if you intentionally want to compute unattested deltas against a legacy artifact (for example, `python3 benchmarks/compare_pr_review_runs.py --baseline benchmarks/results/pr-review-2026-12-18/summary.json --candidate /tmp/pr-review-candidate/summary.json --allow-legacy-baseline`).
+Historical pre-provenance summaries (such as `benchmarks/results/pr-review-2026-12-18/summary.json` and `benchmarks/results/pr-review-2026-12-21-v3/summary.json`) are rejected by default because they record no model, endpoint, or binary commit provenance. Pass `--allow-legacy-baseline` explicitly if you intentionally want to compute unattested deltas against a legacy artifact (for example, `python3 benchmarks/compare_pr_review_runs.py --baseline benchmarks/results/pr-review-2026-12-18/summary.json --candidate /tmp/pr-review-candidate/summary.json --allow-legacy-baseline`).
 
 To package a new pinned public OSS pull request into a SHA-256 verified standalone git bundle without modifying frozen v1 or v2 manifests:
 

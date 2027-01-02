@@ -3,9 +3,13 @@
 
 Validates run provenance compatibility (schema_version, corpus_version,
 execution_mode, provider, endpoint_class, resolved_endpoint, models_used, and
-signed Manvi attestation status) before computing paired per-repeat deltas with
-bootstrap 95% CIs. Fails closed on incompatibilities and rejects unsigned
-legacy baselines unless an explicit override flag is passed.
+whether Manvi records carry a PRReviewAttestation signature) before computing
+paired per-repeat deltas with bootstrap 95% CIs. Fails closed on
+incompatibilities and rejects legacy baselines without provenance unless an
+explicit override flag is passed.
+
+"Attested" here means that the record carries a signature and names a version,
+commit and endpoint. The signature is not cryptographically verified.
 
 Usage:
     python3 benchmarks/compare_pr_review_runs.py \
@@ -246,11 +250,11 @@ def check_run_compatibility(
                     if has_verified_manvi:
                         if base_manvi.get("attested") is not True:
                             provenance_reasons.append(
-                                "baseline_manvi_unattested: baseline Manvi provenance is not backed by signed PRReviewAttestation"
+                                "baseline_manvi_unattested: baseline Manvi provenance does not carry a PRReviewAttestation signature (signatures are not cryptographically verified here)"
                             )
                         if cand_manvi.get("attested") is not True:
                             provenance_reasons.append(
-                                "candidate_manvi_unattested: candidate Manvi provenance is not backed by signed PRReviewAttestation"
+                                "candidate_manvi_unattested: candidate Manvi provenance does not carry a PRReviewAttestation signature (signatures are not cryptographically verified here)"
                             )
 
                 for side, info in (("baseline", base_manvi), ("candidate", cand_manvi)):

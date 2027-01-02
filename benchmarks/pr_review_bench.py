@@ -1389,7 +1389,12 @@ def _extract_manvi_record_provenance(
     configured_context_window: int,
     binary_versions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Extract attested Manvi provenance from PRReviewResult JSON."""
+    """Extract Manvi provenance from PRReviewResult JSON.
+
+    `attested` records that a PRReviewAttestation signature is present beside a
+    version, commit and endpoint. The signature is not cryptographically verified
+    here, so it is no proof against an edited record.
+    """
     attestation = payload.get("attestation") if isinstance(payload.get("attestation"), dict) else {}
     provider_obj = payload.get("provider") if isinstance(payload.get("provider"), dict) else {}
 
