@@ -39,6 +39,8 @@ Re-benchmarked offline against current `HEAD` (`aa5cb13e4d16`, default flags, `-
 
 Shipped default `devmap suspects` reproduced exact per-case rank parity with the flag-gated `20261222-exp-receiver-suspects-fusion` arm across all 40 cases (`0` per-case rank diffs, `0` `BasisMismatch` / `BlobMismatch` skips, `0.0%` fatal refusal, `82.5%` `complete: false`), well within the `1.0 s` median wall-time budget (**verdict: PASSED**).
 
+Read that verdict as a check that the shipped code reproduces the study, not as new evidence for it: at Hit@5 it is 38 versus 36 of 40 cases, the same cases used to adopt blame fusion.
+
 Default behavior with `DEVMAP_EXP_SUSPECTS_FUSION` unset reproduced the exact `20261221-multirepo` baseline (`72.5%` Hit@5, `0.606` MRR).
 
 ## Decision

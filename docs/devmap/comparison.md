@@ -592,6 +592,8 @@ The query row matters for anyone reading across reports: raw cross-report number
   post-graduation default-on `devmap suspects` **passed** against
   `git blame` recency (62.5% vs 50.0% Hit@1; 95.0% vs 90.0% Hit@5; 0.752 vs
   0.660 MRR; 0.0% fatal refusal, 82.5% `complete: false`, 0.376 s median wall).
+  At Hit@5 that is 38 versus 36 of 40 cases, the same cases used to adopt blame
+  fusion, so it is not independent evidence.
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a
   broader neighbourhood, GitNexus returns source, CodeGraph and Gortex return
   narrower traversals. Equal milliseconds are not equal answers.

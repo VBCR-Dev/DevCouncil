@@ -20,7 +20,8 @@ favours `rg`), so treat impact/blast output as a
 partial lower bound rather than a complete breakage check. **Regression suspects
 passed** against `git blame` recency (`62.5%` vs `50.0%` Hit@1; `95.0%`
 vs `90.0%` Hit@5; `0.752` vs `0.660` MRR; `0.0%` fatal refusal, `82.5%`
-`complete: false`).
+`complete: false`). At Hit@5 that is 38 versus 36 of 40 cases, the same cases
+used to adopt blame fusion, so it is not independent evidence.
 
 [![Website](https://img.shields.io/badge/website-devcouncil.vbcr.dev-10B981?style=flat&logo=safari&logoColor=white)](https://devcouncil.vbcr.dev/)
 [![CI](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml/badge.svg)](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml)
@@ -99,7 +100,7 @@ devmap integrate claude             # or cursor, codex, antigravity, opencode, w
 | What would this unsaved edit break? | `devmap preview --file F --content -` | `devmap_preview` |
 | Which tests should I run? | `devmap affected NAME` | `devmap_affected_tests` |
 | What did my last commits reach? | `devmap blast --since REV` | `devmap_blast` |
-| Which commit could have caused this bug? *(passed vs `git blame` recency: 95.0% vs 90.0% Hit@5, 0.752 vs 0.660 MRR, 0.0% fatal refusal, 82.5% `complete: false`; [report](benchmarks/results/accuracy/20270102-post-graduation/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
+| Which commit could have caused this bug? *(passed vs `git blame` recency: 95.0% vs 90.0% Hit@5, 38 vs 36 of the 40 cases blame fusion was adopted on, so not independent evidence; 0.752 vs 0.660 MRR, 0.0% fatal refusal, 82.5% `complete: false`; [report](benchmarks/results/accuracy/20270102-post-graduation/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
 | Where is the code for a behaviour I can't name? | `devmap ask "QUESTION"` | `devmap_ask_evidence` |
 | What can I safely delete? | `devmap dead` | `devmap_dead_symbols` |
 
