@@ -154,11 +154,177 @@ export function measureLocalCommitLag(repoDir, pinnedSha) {
 }
 
 /**
+ * Parse GUSSET_ABI_VERSION from gusset/crates/gusset/src/ffi/mod.rs.
+ * @param {string} text
+ * @returns {number | null}
+ */
+export function parseGussetRustAbiVersion(text) {
+  const m = /\bpub\s+const\s+GUSSET_ABI_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;/.exec(text);
+  return m ? Number.parseInt(m[1], 10) : null;
+}
+
+/**
+ * Parse ExpectedAbiVersion from gusset/gusset.go.
+ * @param {string} text
+ * @returns {number | null}
+ */
+export function parseGussetGoAbiVersion(text) {
+  const m = /\bExpectedAbiVersion\s*=\s*(\d+)\b/.exec(text);
+  return m ? Number.parseInt(m[1], 10) : null;
+}
+
+/**
+ * Parse a package version from Cargo.lock.
+ * @param {string} text
+ * @param {string} pkgName
+ * @returns {string | null}
+ */
+export function parseCargoLockPackageVersion(text, pkgName) {
+  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`\\[\\[package\\]\\]\\s*\\nname\\s*=\\s*"${escaped}"\\s*\\nversion\\s*=\\s*"([^"]+)"`, "m");
+  const m = re.exec(text);
+  return m ? m[1] : null;
+}
+
+/**
+ * Parse workspace/package version from gusset/Cargo.toml.
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function parseGussetCargoVersion(text) {
+  const m = /^\s*version\s*=\s*"([^"]+)"\s*$/m.exec(text);
+  return m ? m[1] : null;
+}
+
+/**
+ * Parse pinned 40-hex commit SHA from .github/actions/setup-gusset/action.yml.
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function parseSetupGussetPin(text) {
+  const m = /^\s*ref:\s*([0-9a-f]{40})\s*$/m.exec(text);
+  return m ? m[1] : null;
+}
+
+/**
+ * Verify Gusset ABI parity between the pinned gusset revision, the sibling
+ * gusset checkout (GUSSET_ABI_VERSION vs ExpectedAbiVersion), and the umbrella
+ * archive lockfile (rust/gusset-engine/Cargo.lock).
+ *
+ * @param {object} opts
+ * @param {string} opts.root
+ * @param {string} opts.gussetDir
+ * @param {string} [opts.manifestPath]
+ * @returns {{ ok: boolean, errors: string[], rustAbi: number | null, goAbi: number | null, pinnedAbi: number | null }}
+ */
+export function checkGussetAbiParity({
+  root = DEFAULT_ROOT,
+  gussetDir,
+  manifestPath = path.join(root, "release-train.json"),
+} = {}) {
+  /** @type {string[]} */
+  const errors = [];
+  if (!gussetDir || !existsSync(gussetDir)) {
+    return {
+      ok: false,
+      errors: [`gusset checkout not found at ${gussetDir ?? "(unset)"}`],
+      rustAbi: null,
+      goAbi: null,
+      pinnedAbi: null,
+    };
+  }
+
+  const ffiPath = path.join(gussetDir, "crates", "gusset", "src", "ffi", "mod.rs");
+  const goPath = path.join(gussetDir, "gusset.go");
+  if (!existsSync(ffiPath)) {
+    errors.push(`missing ${ffiPath}`);
+  }
+  if (!existsSync(goPath)) {
+    errors.push(`missing ${goPath}`);
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors, rustAbi: null, goAbi: null, pinnedAbi: null };
+  }
+
+  const rustAbi = parseGussetRustAbiVersion(readFileSync(ffiPath, "utf8"));
+  const goAbi = parseGussetGoAbiVersion(readFileSync(goPath, "utf8"));
+  if (rustAbi === null) {
+    errors.push(`could not parse GUSSET_ABI_VERSION from ${ffiPath}`);
+  }
+  if (goAbi === null) {
+    errors.push(`could not parse ExpectedAbiVersion from ${goPath}`);
+  }
+  if (rustAbi !== null && goAbi !== null && rustAbi !== goAbi) {
+    errors.push(
+      `gusset ABI mismatch: GUSSET_ABI_VERSION (${rustAbi}) != ExpectedAbiVersion (${goAbi})`,
+    );
+  }
+
+  let pinnedSha = null;
+  const actionPath = path.join(root, ".github", "actions", "setup-gusset", "action.yml");
+  if (existsSync(actionPath)) {
+    pinnedSha = parseSetupGussetPin(readFileSync(actionPath, "utf8"));
+    if (!pinnedSha) {
+      errors.push(`could not parse 40-hex gusset ref from ${actionPath}`);
+    }
+  }
+
+  if (existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      const manifestSha = manifest?.upstreams?.gusset?.commit ?? null;
+      if (pinnedSha && manifestSha && pinnedSha !== manifestSha) {
+        errors.push(
+          `gusset pin mismatch: setup-gusset pins ${pinnedSha.slice(0, 12)} while release-train.json pins ${manifestSha.slice(0, 12)}`,
+        );
+      }
+      if (!pinnedSha) pinnedSha = manifestSha;
+    } catch {
+      // Manifest parse errors are reported by checkDevCouncilParity.
+    }
+  }
+
+  let pinnedAbi = null;
+  if (pinnedSha && existsSync(path.join(gussetDir, ".git"))) {
+    try {
+      const pinnedFfi = execFileSync(
+        "git",
+        ["-C", gussetDir, "show", `${pinnedSha}:crates/gusset/src/ffi/mod.rs`],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
+      pinnedAbi = parseGussetRustAbiVersion(pinnedFfi);
+      if (pinnedAbi !== null && goAbi !== null && pinnedAbi !== goAbi) {
+        errors.push(
+          `gusset ABI skew: pinned gusset ${pinnedSha.slice(0, 12)} has GUSSET_ABI_VERSION=${pinnedAbi} while checkout expects ExpectedAbiVersion=${goAbi}`,
+        );
+      }
+    } catch {
+      // Pinned commit may not exist in shallow/synthetic checkouts.
+    }
+  }
+
+  const lockPath = path.join(root, "rust", "gusset-engine", "Cargo.lock");
+  const cargoTomlPath = path.join(gussetDir, "Cargo.toml");
+  if (existsSync(lockPath) && existsSync(cargoTomlPath)) {
+    const lockedVer = parseCargoLockPackageVersion(readFileSync(lockPath, "utf8"), "gusset");
+    const checkoutVer = parseGussetCargoVersion(readFileSync(cargoTomlPath, "utf8"));
+    if (lockedVer && checkoutVer && lockedVer !== checkoutVer) {
+      errors.push(
+        `umbrella Cargo.lock pins gusset ${lockedVer} while gusset checkout is ${checkoutVer}`,
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, errors, rustAbi, goAbi, pinnedAbi };
+}
+
+/**
  * Run DevCouncil pin parity and lag checks.
  * @param {object} [opts]
  * @param {string} [opts.root]
  * @param {string} [opts.manifestPath]
  * @param {string} [opts.localWorkspace]
+ * @param {string} [opts.gussetDir]
  * @param {number} [opts.maxLag]
  * @param {Record<string, number>} [opts.lagOverrides]
  * @returns {{ ok: boolean, errors: string[], checkedGoMods: string[], lag: Record<string, number | null> }}
@@ -167,6 +333,7 @@ export function checkDevCouncilParity({
   root = DEFAULT_ROOT,
   manifestPath = path.join(root, "release-train.json"),
   localWorkspace = "",
+  gussetDir = "",
   maxLag,
   lagOverrides = {},
 } = {}) {
@@ -244,6 +411,13 @@ export function checkDevCouncilParity({
         `upstream ${name} pin ${pinnedSha.slice(0, 12)} lags HEAD by ${commitsBehind} commits (limit: ${ceiling})`,
       );
     }
+  }
+
+  const resolvedGussetDir =
+    gussetDir || (localWorkspace && existsSync(path.join(localWorkspace, "gusset")) ? path.join(localWorkspace, "gusset") : "");
+  if (resolvedGussetDir) {
+    const abiRes = checkGussetAbiParity({ root, gussetDir: resolvedGussetDir, manifestPath });
+    errors.push(...abiRes.errors);
   }
 
   return { ok: errors.length === 0, errors, checkedGoMods: goMods, lag };

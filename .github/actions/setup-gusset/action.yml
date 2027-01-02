@@ -23,15 +23,14 @@ runs:
       with:
         repository: bharathvbcr/gusset
         # Pinned to the sibling revision this tree was linked against, and the
-        # one rust/gusset-engine builds --locked against (gusset v0.0.3: the I1
-        # WaitBuffer fix, ErrBadArg refusals; needs libc 0.2.191 for Apple
-        # F_SETNOSIGPIPE; since 2026-11-12 a Rust 1.100 floor with the
-        # allocator API always on). Bump deliberately, in the same change as the
-        # code that needs it: tracking main would let a Gusset push fail a
-        # DevCouncil release without a DevCouncil commit. ci:local and
-        # rust/verify.sh fail when ../gusset is at another revision
+        # one rust/gusset-engine builds --locked against (gusset ABI v3,
+        # GUSSET_ABI_VERSION=3, ExpectedStatsSize=40, go 1.27.5, Rust 1.100
+        # floor with the allocator API always on). Bump deliberately, in the
+        # same change as the code that needs it: tracking main would let a
+        # Gusset push fail a DevCouncil release without a DevCouncil commit.
+        # ci:local and rust/verify.sh fail when ../gusset is at another revision
         # (rust/gusset-engine/check-pin.sh).
-        ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+        ref: 59e94bf95530413aeb048ce99368d1447650f7af
         path: third_party/gusset
         persist-credentials: false
 
