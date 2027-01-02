@@ -821,3 +821,121 @@ test("non-applicable peer cells are classified as not_applicable and only runnab
   assert.equal(summary.byPath.not_applicable, 9);
   assert.equal(summary.byPath.competition_bench ?? 0, 0);
 });
+
+test("validation enforces install_footprint, n >= 2, n >= repeat_count, balanced counts, and load_gate.sessions <= 1 on new manifests", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-sampling-test-"));
+  try {
+    const rel = "benchmarks/results/competition/20270102-parity-refresh/devmap-vs-codegraph";
+    const runDir = path.join(tmpDir, rel);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "REPORT.md"), "# Pairwise Report\n", "utf8");
+
+    const baseManifest = () => ({
+      schema_version: 1,
+      run_id: "20270102-parity-refresh/devmap-vs-codegraph",
+      run_date: "2027-01-02",
+      session_id: "20270102-parity-refresh/devmap-vs-codegraph",
+      title: "DevMap vs CodeGraph (pairwise)",
+      report_path: "REPORT.md",
+      raw_paths: ["summary.json"],
+      repeat_count: 2,
+      interleaved: true,
+      primary_statistic: "min",
+      tools: {
+        devmap: { label: "DevMap 0.2.5", version: "0.2.5" },
+        codegraph: { label: "CodeGraph", version: "1.6.0" },
+      },
+      corpora: [{ name: "DevCouncil" }],
+      metrics: [
+        { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 1.0, median: 1.1, max: 1.2, peak_rss_mib: 500, store_mib: 100 },
+        { corpus: "DevCouncil", stage: "cold", tool: "codegraph", unit: "s", n: 2, min: 2.0, median: 2.1, max: 2.2, peak_rss_mib: 900, store_mib: 80 },
+      ],
+      load_gate: { max_load: 6.0, passed: true, sessions: 1 },
+    });
+
+    const writeManifest = (m) =>
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(m, null, 2), "utf8");
+
+    const data = cloneCheckedIn();
+    for (const c of data.cells) {
+      if (c.status === "verified" && typeof c.source_ref === "string" && !c.source_ref.startsWith("https://")) {
+        c.source_ref = `${rel}/REPORT.md`;
+        c.source_type = "public_doc";
+        delete c.manifest_ref;
+      }
+    }
+    const fpCell = data.cells.find(
+      (c) => c.tool_id === "codegraph" && c.dimension_id === "install_footprint"
+    );
+    delete fpCell.verification_path;
+    delete fpCell.blocker_reason;
+    Object.assign(fpCell, {
+      status: "verified",
+      summary: "Standalone native binary; 900 MiB cold peak RSS on DevCouncil",
+      pinned_version: "1.6.0",
+      verified_date: "2027-01-02",
+      source_type: "reproduced_run",
+      source_ref: `${rel}/REPORT.md`,
+      manifest_ref: `${rel}/summary.json`,
+    });
+
+    // 1. Valid balanced pairwise manifest with numeric peak_rss_mib passes.
+    writeManifest(baseManifest());
+    assert.deepEqual(validateParityMatrix(data, { repoRoot: tmpDir }), []);
+
+    // 2. Unbacked install_footprint (peak_rss_mib: null) is rejected.
+    const noRss = baseManifest();
+    noRss.metrics[1].peak_rss_mib = null;
+    writeManifest(noRss);
+    const rssErrs = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      rssErrs.some((e) => e.includes("CodeGraph") && e.includes("no measured result")),
+      `expected missing install_footprint error, got: ${rssErrs.join("; ")}`
+    );
+
+    // 3. Pooled manifest (load_gate.sessions > 1) is rejected.
+    const pooled = baseManifest();
+    pooled.load_gate.sessions = 5;
+    writeManifest(pooled);
+    const pooledErrs = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      pooledErrs.some((e) => e.includes("load_gate.sessions")),
+      `expected pooled sessions error, got: ${pooledErrs.join("; ")}`
+    );
+
+    // 4. n < 2 timed row is rejected.
+    const singleSample = baseManifest();
+    singleSample.repeat_count = 1;
+    singleSample.metrics[0].n = 1;
+    singleSample.metrics[1].n = 1;
+    writeManifest(singleSample);
+    const nErrs = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      nErrs.some((e) => e.includes("n >= 2")),
+      `expected n >= 2 error, got: ${nErrs.join("; ")}`
+    );
+
+    // 5. n < repeat_count is rejected.
+    const belowRepeat = baseManifest();
+    belowRepeat.repeat_count = 3;
+    writeManifest(belowRepeat);
+    const repErrs = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      repErrs.some((e) => e.includes("repeat_count")),
+      `expected n < repeat_count error, got: ${repErrs.join("; ")}`
+    );
+
+    // 6. Asymmetric per-stage tool counts are rejected.
+    const asymmetric = baseManifest();
+    asymmetric.metrics[0].n = 4;
+    asymmetric.metrics[1].n = 2;
+    writeManifest(asymmetric);
+    const asymErrs = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      asymErrs.some((e) => e.includes("unbalanced sample counts")),
+      `expected unbalanced counts error, got: ${asymErrs.join("; ")}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

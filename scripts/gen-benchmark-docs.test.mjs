@@ -15,6 +15,7 @@ import {
   formatSpread,
   hasVerifiedOracle,
   loadRunManifest,
+  renderCompetitionIndexBlock,
   renderComparisonSummaryBlock,
   renderNoiseGatedLatencyBlock,
   renderPeerStagesBlock,
@@ -87,6 +88,111 @@ describe("validateManifest", () => {
         ),
       /min <= median <= max/
     );
+  });
+
+  it("rejects n < 2, n < repeat_count, unbalanced tool counts, and load_gate.sessions > 1 on new manifests", () => {
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            run_id: "20270102-new",
+            repeat_count: 1,
+            metrics: [{ corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 1, min: 0.8, median: 0.8, max: 0.8 }],
+          })
+        ),
+      /n >= 2/
+    );
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            run_id: "20270102-new",
+            repeat_count: 3,
+            metrics: [{ corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 0.8, median: 0.85, max: 0.9 }],
+          })
+        ),
+      /repeat_count/
+    );
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            run_id: "20270102-new",
+            repeat_count: 2,
+            metrics: [
+              { corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 4, min: 0.8, median: 0.85, max: 0.9 },
+              { corpus: "DevPrism", stage: "cold", tool: "orbit", unit: "s", n: 2, min: 1.0, median: 1.1, max: 1.2 },
+            ],
+          })
+        ),
+      /unbalanced sample counts/
+    );
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            run_id: "20270102-new",
+            load_gate: { max_load: 6.0, passed: true, sessions: 5 },
+          })
+        ),
+      /load_gate\.sessions/
+    );
+  });
+
+  it("discovers nested per-pair manifests without merging sessions and indexes each pair separately", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-pairwise-discover-"));
+    try {
+      const parent = path.join(tmp, "20270102-parity-refresh");
+      const pairA = path.join(parent, "devmap-vs-codegraph");
+      const pairB = path.join(parent, "devmap-vs-gitnexus");
+      fs.mkdirSync(pairA, { recursive: true });
+      fs.mkdirSync(pairB, { recursive: true });
+
+      const manifestA = makeValidManifest({
+        run_id: "20270102-parity-refresh/devmap-vs-codegraph",
+        run_date: "2027-01-02",
+        session_id: "20270102-parity-refresh/devmap-vs-codegraph",
+        repeat_count: 2,
+        tools: {
+          devmap: { label: "DevMap", version: "0.2.5" },
+          codegraph: { label: "CodeGraph", version: "1.6.0" },
+        },
+        metrics: [
+          { corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 0.8, median: 0.85, max: 0.9 },
+          { corpus: "DevPrism", stage: "cold", tool: "codegraph", unit: "s", n: 2, min: 1.1, median: 1.15, max: 1.2 },
+        ],
+        load_gate: { max_load: 6.0, passed: true, sessions: 1 },
+      });
+      const manifestB = makeValidManifest({
+        run_id: "20270102-parity-refresh/devmap-vs-gitnexus",
+        run_date: "2027-01-02",
+        session_id: "20270102-parity-refresh/devmap-vs-gitnexus",
+        repeat_count: 2,
+        tools: {
+          devmap: { label: "DevMap", version: "0.2.5" },
+          gitnexus: { label: "GitNexus", version: "1.6.9" },
+        },
+        metrics: [
+          { corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 0.82, median: 0.86, max: 0.91 },
+          { corpus: "DevPrism", stage: "cold", tool: "gitnexus", unit: "s", n: 2, min: 1.4, median: 1.45, max: 1.5 },
+        ],
+        load_gate: { max_load: 6.0, passed: true, sessions: 1 },
+      });
+
+      fs.writeFileSync(path.join(pairA, "summary.json"), JSON.stringify(manifestA, null, 2));
+      fs.writeFileSync(path.join(pairB, "summary.json"), JSON.stringify(manifestB, null, 2));
+
+      const runs = discoverRuns(tmp);
+      assert.equal(runs.length, 2);
+      assert.throws(() => assertSameSession(runs), /separate benchmark sessions/);
+
+      const indexMd = renderCompetitionIndexBlock(runs, ".", []);
+      assert.match(indexMd, /Pairwise runs compare DevMap only against the paired peer in that session/);
+      assert.match(indexMd, /20270102-parity-refresh\/devmap-vs-codegraph\/summary\.json/);
+      assert.match(indexMd, /20270102-parity-refresh\/devmap-vs-gitnexus\/summary\.json/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

@@ -390,6 +390,81 @@ export function validateComparisonClaims(
   return violations;
 }
 
+export const LEGACY_UNBALANCED_RUN_IDS = new Set([
+  "20261221-parity-refresh",
+  "20261224-parity-refresh",
+  "20270101-parity-refresh",
+  "20261221-sixtool",
+]);
+
+/**
+ * Enforce single-session, balanced sample-count invariants on new canonical v1
+ * manifests (n >= 2, n >= repeat_count, equal per-stage tool counts, and
+ * load_gate.sessions <= 1). Committed historical runs listed in
+ * LEGACY_UNBALANCED_RUN_IDS are exempted so historical artifacts remain intact.
+ *
+ * @param {Record<string, any>} manifest
+ * @param {string} [sourceLabel]
+ */
+export function validateManifestSampling(manifest, sourceLabel = "manifest") {
+  if (!manifest || typeof manifest !== "object") return;
+  if (typeof manifest.run_id === "string" && LEGACY_UNBALANCED_RUN_IDS.has(manifest.run_id)) {
+    return;
+  }
+  if (
+    manifest.load_gate &&
+    typeof manifest.load_gate === "object" &&
+    manifest.load_gate.sessions !== undefined
+  ) {
+    const sessions = manifest.load_gate.sessions;
+    if (!Number.isInteger(sessions) || sessions < 1 || sessions > 1) {
+      throw new Error(
+        `${sourceLabel}: load_gate.sessions must be <= 1 (got ${JSON.stringify(sessions)}); do not pool multiple sessions into one manifest`
+      );
+    }
+  }
+  if (Array.isArray(manifest.metrics)) {
+    /** @type {Map<string, Array<{ tool: string, n: number }>>} */
+    const byStage = new Map();
+    for (const [idx, row] of manifest.metrics.entries()) {
+      if (!row || typeof row !== "object") continue;
+      if (!Number.isInteger(row.n) || row.n < 2) {
+        throw new Error(
+          `${sourceLabel}: metrics[${idx}] (${row.corpus}/${row.stage}/${row.tool}) has n=${row.n}; timed rows require n >= 2`
+        );
+      }
+      if (Number.isInteger(manifest.repeat_count) && row.n < manifest.repeat_count) {
+        throw new Error(
+          `${sourceLabel}: metrics[${idx}] (${row.corpus}/${row.stage}/${row.tool}) has n=${row.n} < repeat_count (${manifest.repeat_count})`
+        );
+      }
+      const key = `${row.corpus}::${row.stage}`;
+      const list = byStage.get(key) ?? [];
+      list.push({ tool: row.tool, n: row.n });
+      byStage.set(key, list);
+    }
+    for (const [key, entries] of byStage.entries()) {
+      const uniqueN = new Set(entries.map((e) => e.n));
+      if (uniqueN.size > 1) {
+        const detail = entries.map((e) => `${e.tool}=${e.n}`).join(", ");
+        throw new Error(
+          `${sourceLabel}: unbalanced sample counts for ${key} (${detail}); all tools in a stage must have equal n`
+        );
+      }
+    }
+  }
+  if (Array.isArray(manifest.queries)) {
+    for (const [idx, row] of manifest.queries.entries()) {
+      if (!row || typeof row !== "object") continue;
+      if (!Number.isInteger(row.n) || row.n < 2) {
+        throw new Error(
+          `${sourceLabel}: queries[${idx}] (${row.corpus}/${row.symbol}/${row.tool}) has n=${row.n}; query rows require n >= 2`
+        );
+      }
+    }
+  }
+}
+
 /**
  * Validate a canonical v1 benchmark summary manifest.
  * Throws an Error with a clear message if any required field is missing or invalid.
@@ -470,6 +545,7 @@ export function validateManifest(manifest, sourceLabel = "manifest") {
       );
     }
   }
+  validateManifestSampling(m, sourceLabel);
   return m;
 }
 
@@ -723,13 +799,27 @@ export function discoverRuns(competitionDir = COMPETITION_DIR) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(competitionDir, entry.name);
     const summaryPath = path.join(dir, "summary.json");
-    if (!fs.existsSync(summaryPath)) continue;
-    const raw = readJson(summaryPath);
-    const isV1 = raw && raw.schema_version === 1;
-    const isLegacyMultiRepo =
-      raw && typeof raw.summary === "object" && fs.existsSync(path.join(dir, "comparison.json"));
-    if (!isV1 && !isLegacyMultiRepo) continue;
-    runs.push(loadRunManifest(dir));
+    if (fs.existsSync(summaryPath)) {
+      const raw = readJson(summaryPath);
+      const isV1 = raw && raw.schema_version === 1;
+      const isLegacyMultiRepo =
+        raw && typeof raw.summary === "object" && fs.existsSync(path.join(dir, "comparison.json"));
+      if (!isV1 && !isLegacyMultiRepo) continue;
+      runs.push(loadRunManifest(dir));
+      continue;
+    }
+    // Support per-pair subdirectories (e.g. <date>-parity-refresh/devmap-vs-<peer>/summary.json)
+    // without merging rows across sessions.
+    const subEntries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const sub of subEntries) {
+      if (!sub.isDirectory()) continue;
+      const subDir = path.join(dir, sub.name);
+      const subSummaryPath = path.join(subDir, "summary.json");
+      if (!fs.existsSync(subSummaryPath)) continue;
+      const raw = readJson(subSummaryPath);
+      if (!raw || raw.schema_version !== 1) continue;
+      runs.push(loadRunManifest(subDir));
+    }
   }
   runs.sort((a, b) => {
     if (a.run_date !== b.run_date) return b.run_date.localeCompare(a.run_date);
@@ -1860,7 +1950,7 @@ export function renderCompetitionIndexBlock(runs, relCompBase = ".", gatedRuns =
   return [
     "### Structured competition runs (auto-indexed from `summary.json`)",
     "",
-    "Each row is a separate benchmark session. **Do not compare cells across sessions or across different corpus sets.**",
+    "Each row is a separate benchmark session. **Do not compare cells across sessions or across different corpus sets.** Pairwise runs compare DevMap only against the paired peer in that session.",
     "",
     "| Run | Date | Corpora | Statistic | Tools | Artifacts |",
     "|---|---|---:|---|---|---|",

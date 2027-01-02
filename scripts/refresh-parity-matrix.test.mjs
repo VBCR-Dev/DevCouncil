@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -8,12 +10,15 @@ import {
   findStaleCells,
   validateParityMatrix,
 } from "./check-parity-matrix.mjs";
+import { assertSameSession, validateManifest } from "./gen-benchmark-docs.mjs";
 import {
   PINNED_PEERS,
   buildCanonicalManifest,
+  discoverParityRunManifests,
   normalizeVersion,
   refreshParityMatrixData,
   renderCompetitionReport,
+  runBenchmarkRefresh,
 } from "./refresh-parity-matrix.mjs";
 
 const checkedInData = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
@@ -323,4 +328,211 @@ test("renderCompetitionReport outputs reproducible markdown with binary digests 
   assert.ok(report.includes("GitNexus"));
   assert.ok(report.includes("Gortex"));
   assert.ok(report.includes("a".repeat(64)));
+});
+
+test("runBenchmarkRefresh emits separate pairwise summary.json manifests with unique session_ids and balanced n >= 2", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-pairwise-bench-"));
+  try {
+    const corpusDir = path.join(tmpDir, "tiny-repo");
+    fs.mkdirSync(corpusDir, { recursive: true });
+    fs.writeFileSync(path.join(corpusDir, "app.py"), "def hello():\n    return 1\n", "utf8");
+    execFileSync("git", ["init", "-q"], { cwd: corpusDir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: corpusDir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: corpusDir });
+    execFileSync("git", ["add", "app.py"], { cwd: corpusDir });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: corpusDir });
+
+    const devmapStub = path.join(tmpDir, "stub-devmap");
+    fs.writeFileSync(
+      devmapStub,
+      [
+        "#!/usr/bin/env python3",
+        "import json, pathlib, sys",
+        "args = sys.argv[1:]",
+        "if '--version' in args:",
+        "    print('devmap 0.2.5')",
+        "elif 'paths' in args:",
+        "    r = args[-1]",
+        "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r) / '.devmap' / 'codeintel' / 'devmap.sqlite')}))",
+        "elif 'build' in args:",
+        "    db = pathlib.Path(args[args.index('--db') + 1])",
+        "    db.parent.mkdir(parents=True, exist_ok=True)",
+        "    db.write_bytes(b'd' * 4096)",
+        "    print(json.dumps({'ok': True}))",
+        "elif 'search' in args:",
+        "    q = args[args.index('search') + 1]",
+        "    p = pathlib.Path('gt_python/m0.py')",
+        "    items = [{'file_path': 'gt_python/m0.py', 'symbol_name': q}] if p.exists() and q in p.read_text() else []",
+        "    print(json.dumps({'items': items, 'truncated': False, 'resolution': 'Available', 'total': len(items), 'shown': len(items), 'hidden': 0}))",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    const gitnexusStub = path.join(tmpDir, "stub-gitnexus");
+    fs.writeFileSync(
+      gitnexusStub,
+      [
+        "#!/usr/bin/env python3",
+        "import json, pathlib, sys",
+        "args = sys.argv[1:]",
+        "if '--version' in args:",
+        "    print('1.6.9')",
+        "elif 'analyze' in args:",
+        "    d = pathlib.Path('.gitnexus')",
+        "    d.mkdir(parents=True, exist_ok=True)",
+        "    (d / 'idx.bin').write_bytes(b'g' * 4096)",
+        "    print(json.dumps({'ok': True}))",
+        "elif 'context' in args:",
+        "    q = args[args.index('context') + 1]",
+        "    p = pathlib.Path('gt_python/m0.py')",
+        "    if p.exists() and q in p.read_text():",
+        "        print(json.dumps({'status': 'found', 'symbol': {'filePath': 'gt_python/m0.py', 'name': q}}))",
+        "    else:",
+        "        print(json.dumps({'status': 'not_found'}))",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    const codegraphStub = path.join(tmpDir, "stub-codegraph");
+    fs.writeFileSync(
+      codegraphStub,
+      [
+        "#!/usr/bin/env python3",
+        "import json, pathlib, sys",
+        "args = sys.argv[1:]",
+        "if '--version' in args:",
+        "    print('1.6.0')",
+        "elif 'init' in args or 'index' in args:",
+        "    d = pathlib.Path('.codegraph')",
+        "    d.mkdir(parents=True, exist_ok=True)",
+        "    (d / 'graph.db').write_bytes(b'c' * 4096)",
+        "    print(json.dumps({'ok': True}))",
+        "elif 'query' in args:",
+        "    q = args[args.index('query') + 1]",
+        "    p = pathlib.Path('gt_python/m0.py')",
+        "    items = [{'file': 'gt_python/m0.py', 'name': q}] if p.exists() and q in p.read_text() else []",
+        "    print(json.dumps({'results': items}))",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    const outDir = path.join(tmpDir, "20270102-parity-refresh");
+    const result = runBenchmarkRefresh({
+      repoRoot: REPO_ROOT,
+      devmapBin: devmapStub,
+      peerBins: { codegraph: codegraphStub, gitnexus: gitnexusStub },
+      outDir,
+      repeat: 2,
+      aaRounds: 2,
+      maxLoad: 100.0,
+      runDate: "2027-01-02",
+      corpusDir,
+      corpusName: "tiny",
+    });
+
+    assert.equal(result.mode, "pairwise");
+    assert.equal(result.sessions.length, 2);
+    assert.equal(
+      fs.existsSync(path.join(outDir, "summary.json")),
+      false,
+      "pairwise refresh must not write a pooled top-level summary.json"
+    );
+    assert.ok(fs.existsSync(path.join(outDir, "REPORT.md")));
+
+    const discovered = discoverParityRunManifests(outDir, tmpDir);
+    assert.equal(discovered.length, 2);
+
+    const sessionIds = new Set(discovered.map((d) => d.manifest.session_id));
+    assert.equal(sessionIds.size, 2, "each pairwise manifest must have a unique session_id");
+
+    for (const { manifest } of discovered) {
+      validateManifest(manifest, manifest.run_id);
+      assertSameSession([manifest]);
+      assert.equal(manifest.load_gate.sessions, 1);
+      assert.equal(Object.keys(manifest.tools).length, 2);
+      assert.ok(manifest.tools.devmap);
+      const peerKey = Object.keys(manifest.tools).find((k) => k !== "devmap");
+      for (const stage of ["cold", "refresh", "edit", "query_search"]) {
+        const dm = manifest.metrics.find((m) => m.tool === "devmap" && m.stage === stage);
+        const pr = manifest.metrics.find((m) => m.tool === peerKey && m.stage === stage);
+        assert.ok(dm && pr, `missing ${stage} metric in ${manifest.run_id}`);
+        assert.ok(dm.n >= 2, `devmap ${stage} n=${dm.n} must be >= 2`);
+        assert.equal(dm.n, pr.n, `unbalanced ${stage} counts in ${manifest.run_id}: devmap=${dm.n} vs ${peerKey}=${pr.n}`);
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("refreshParityMatrixData applies per-pair manifests without cross-session merging", () => {
+  const makePairManifest = (peerKey, peerLabel, peerVersion, devmapCold, peerCold) =>
+    buildCanonicalManifest({
+      runId: `20270102-parity-refresh/devmap-vs-${peerKey}`,
+      runDate: "2027-01-02",
+      title: `DevMap 0.2.5 vs ${peerLabel} (pairwise)`,
+      host: "Linux test host",
+      repeatCount: 2,
+      interleaved: true,
+      primaryStatistic: "min",
+      rawPaths: ["summary.json", "provenance.json", "binaries.json"],
+      tools: {
+        devmap: { label: "DevMap 0.2.5 (schema 49)", version: "0.2.5", sha256: "a".repeat(64), interface: "CLI" },
+        [peerKey]: { label: peerLabel, version: peerVersion, sha256: "b".repeat(64), interface: "CLI" },
+      },
+      corpora: [{ name: "DevCouncil", commit: "abcdef12", files: 2150 }],
+      metrics: [
+        { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 2, min: devmapCold, median: devmapCold + 0.1, max: devmapCold + 0.2, peak_rss_mib: 600, store_mib: 140 },
+        { corpus: "DevCouncil", stage: "cold", tool: peerKey, unit: "s", n: 2, min: peerCold, median: peerCold + 0.1, max: peerCold + 0.2, peak_rss_mib: 900, store_mib: 75 },
+        { corpus: "DevCouncil", stage: "edit", tool: "devmap", unit: "s", n: 2, min: 0.5, median: 0.55, max: 0.6 },
+        { corpus: "DevCouncil", stage: "edit", tool: peerKey, unit: "s", n: 2, min: 0.4, median: 0.45, max: 0.5 },
+        { corpus: "DevCouncil", stage: "refresh", tool: "devmap", unit: "s", n: 2, min: 0.1, median: 0.11, max: 0.12 },
+        { corpus: "DevCouncil", stage: "refresh", tool: peerKey, unit: "s", n: 2, min: 0.2, median: 0.22, max: 0.24 },
+        { corpus: "DevCouncil", stage: "query_search", tool: "devmap", unit: "ms", n: 4, min: 40, median: 45, max: 50 },
+        { corpus: "DevCouncil", stage: "query_search", tool: peerKey, unit: "ms", n: 4, min: 80, median: 85, max: 90 },
+      ],
+      accuracy: {
+        devmap: { defs_passed: 4, defs_total: 4, edit_passed: 2, edit_total: 2, languages: ["Python"] },
+        [peerKey]: { defs_passed: 4, defs_total: 4, edit_passed: 2, edit_total: 2, languages: ["Python"] },
+      },
+      loadGate: { max_load: 6.0, passed: true, min_load: 0.5, max_observed_load: 0.9, sessions: 1 },
+    });
+
+  const cgManifest = makePairManifest("codegraph", "CodeGraph", "1.6.0", 2.0, 3.0);
+  const gnManifest = makePairManifest("gitnexus", "GitNexus", "1.6.9", 2.5, 1.5);
+  const cgDir = "benchmarks/results/competition/20270102-parity-refresh/devmap-vs-codegraph";
+  const gnDir = "benchmarks/results/competition/20270102-parity-refresh/devmap-vs-gitnexus";
+
+  const seedCells = [
+    ...MEASURED.map((d) => measuredCell("devmap", d, EARLIER_REFRESH_REF, "old")),
+    ...MEASURED.map((d) => measuredCell("codegraph", d, EARLIER_REFRESH_REF, "old")),
+    ...MEASURED.map((d) => measuredCell("gitnexus", d, EARLIER_REFRESH_REF, "old")),
+  ];
+
+  const after = refreshParityMatrixData(matrixWith(seedCells), {
+    competitionManifests: [
+      { manifest: cgManifest, runDirRel: cgDir },
+      { manifest: gnManifest, runDirRel: gnDir },
+    ],
+    schemas: { devmapStoreCurrent: 49, devmapStoreMinReader: 30 },
+    mcpToolCount: 39,
+    mcpCoreToolCount: 11,
+    updatedDate: "2027-01-02",
+  });
+
+  // Each peer cites its own pairwise manifest.
+  assert.equal(cellOf(after, "codegraph", "index_build_incremental_time").manifest_ref, `${cgDir}/summary.json`);
+  assert.equal(cellOf(after, "gitnexus", "index_build_incremental_time").manifest_ref, `${gnDir}/summary.json`);
+  assert.equal(cellOf(after, "codegraph", "install_footprint").manifest_ref, `${cgDir}/summary.json`);
+  assert.equal(cellOf(after, "gitnexus", "install_footprint").manifest_ref, `${gnDir}/summary.json`);
+
+  // DevMap cites one single pairwise manifest and does not merge GitNexus's cold win from the other session.
+  const dmBuild = cellOf(after, "devmap", "index_build_incremental_time");
+  assert.equal(dmBuild.manifest_ref, `${cgDir}/summary.json`);
+  assert.match(dmBuild.summary, /2\.00 s cold \(min of 2\)/);
+  assert.doesNotMatch(dmBuild.summary, /GitNexus/);
+  assert.match(dmBuild.summary, /peer figures in this row are from other runs/);
 });
