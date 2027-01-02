@@ -30,8 +30,10 @@ also builds maps enables the default `parse` feature. `devmap-query` owns its
 HTML renderer asset, so vendoring the crate does not require copying or
 rewriting paths into another language tree. Always use
 `paths::store_path(repository_root)` instead of appending `.devmap` or
-`.devcouncil`: the resolver honors `DEVMAP_HOME`, an existing standalone
-layout, and the legacy DevCouncil layout in their documented precedence.
+`.devcouncil`: the resolver honors, in this order, `DEVMAP_HOME`, an absolute
+`DEVMAP_STATE_ROOT` (`<root>/worktrees/<slug>-<hash>` for each worktree), an
+existing `.devmap/`, an existing `.devcouncil/`, and `.devmap/` for a repository
+with neither.
 
 `open_read_only` requires an existing current-schema store and never creates,
 migrates, or heals it. Writer processes continue to own schema migration.

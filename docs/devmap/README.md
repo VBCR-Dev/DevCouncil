@@ -1305,13 +1305,23 @@ not computed, the guide says so and names what to use instead.
 
 Resolved per repository, in this order:
 
-1. `$DEVMAP_HOME` — an explicit answer always wins, and is the only way to put
-   state outside the repository.
-2. `<repo>/.devmap/` when it already exists.
-3. `<repo>/.devcouncil/` when it already exists — a repository shared with
+1. `$DEVMAP_HOME` — an explicit answer always wins. It names one directory and
+   is used as given, so it suits a single repository.
+2. `$DEVMAP_STATE_ROOT` — one root outside the repository for any number of
+   worktrees. Each worktree gets `<root>/worktrees/<slug>-<hash>`, where the
+   slug comes from the last part of the worktree's path and the hash from the
+   whole canonical path. Only an absolute value counts: an empty or relative one
+   is ignored.
+3. `<repo>/.devmap/` when it already exists.
+4. `<repo>/.devcouncil/` when it already exists — a repository shared with
    [DevCouncil](https://github.com/bharathvbcr/DevCouncil) keeps its layout, so
    both tools keep agreeing about one file.
-4. `<repo>/.devmap/` otherwise.
+5. `<repo>/.devmap/` otherwise.
+
+Setting `DEVMAP_STATE_ROOT` moves nothing. A repository that already has a store
+in `.devmap/` or `.devcouncil/` starts an empty one under the new root, and needs
+`devmap build --manifest`. A worktree that is moved or renamed gets a new
+directory for the same reason.
 
 `--db` overrides the store path directly; a relative value is resolved against
 the invoking directory. A relative `DEVMAP_HOME` is resolved against the

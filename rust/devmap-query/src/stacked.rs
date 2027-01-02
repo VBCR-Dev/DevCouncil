@@ -3834,35 +3834,115 @@ impl StackedStore {
             .as_deref()
     }
 
-    /// Put [`Self::incompleteness_reason`] on a lane answer's JSON, appended to
-    /// any `walk_incomplete` the producer already gave, and stamp the
-    /// delta's freshness on an answer type that carries none of its own
-    /// (`literals`, `doc_drift`, `savings` do not go through the engine's
-    /// freshness exit). A value that is not an object is left alone.
-    pub fn attach_incompleteness(&self, value: &mut serde_json::Value) -> Result<()> {
+    /// Unified stacked exit gate for every non-status JSON answer on a stacked
+    /// worktree lane (shared by MCP `lane_answer` / `run_dispatch` and CLI
+    /// `ReadStore::emit_answer`).
+    ///
+    /// 1. Appends any lane incompleteness reason to structured `honesty` (as a
+    ///    warning-severity [`crate::honesty::HonestyCategory::Overlay`] caveat)
+    ///    and keeps legacy `walk_incomplete` derived from `honesty`.
+    /// 2. Replaces any donor or unverified `source_freshness` with the stacked
+    ///    lane's own worktree freshness whenever the lane has delta changes or
+    ///    unsynced edits.
+    /// 3. Derives `(IndexState, Option<RecoveryAction>)` against the lane's own
+    ///    `base_store()` and worktree freshness via
+    ///    [`crate::contract::derive_store_json_health_with_freshness`] (never
+    ///    probing a donor store), downgrading `index_state` to `Stale` on dirty
+    ///    or unsynced worktrees, and stamps `index_state` and `recovery_action`
+    ///    monotonically onto `value`.
+    pub fn apply_exit_gate(
+        &self,
+        value: &mut serde_json::Value,
+    ) -> Result<(
+        devmap_store::IndexState,
+        Option<devmap_store::RecoveryAction>,
+    )> {
         let reason = self.incompleteness_reason()?;
-        let Some(object) = value.as_object_mut() else {
-            return Ok(());
+        let unsynced_state = match self.unsynced_paths() {
+            Ok(paths) if paths.is_empty() => None,
+            Ok(paths) => Some(format!(
+                "{} edited file(s) are not in the stacked delta yet",
+                paths.len()
+            )),
+            Err(err) => Some(format!(
+                "cannot tell whether the stacked delta is current ({err})"
+            )),
         };
-        if let Some(reason) = reason {
-            let existing = object
-                .get("walk_incomplete")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if let Some(combined) = devmap_analyze::combine_reasons(existing, Some(reason)) {
+        let is_unsynced = unsynced_state.is_some();
+        let is_dirty = self.has_delta_changes();
+        let lane_stale = is_dirty || is_unsynced;
+
+        if let Some(object) = value.as_object_mut() {
+            if let Some(reason) = reason {
+                let mut summary = match object.get("honesty").and_then(|v| {
+                    serde_json::from_value::<crate::honesty::HonestySummary>(v.clone()).ok()
+                }) {
+                    Some(existing) => existing,
+                    None => object
+                        .get("walk_incomplete")
+                        .and_then(serde_json::Value::as_str)
+                        .map(crate::honesty::HonestySummary::from_legacy_reason)
+                        .unwrap_or_default(),
+                };
+                if !summary.caveats.iter().any(|c| c.message() == reason) {
+                    summary.push_coverage_gap(
+                        crate::honesty::HonestyCategory::Overlay,
+                        None,
+                        reason,
+                    );
+                }
+                if let Some(combined) = summary.legacy_walk_incomplete() {
+                    object.insert(
+                        "walk_incomplete".into(),
+                        serde_json::Value::String(combined),
+                    );
+                }
+                object.insert("honesty".into(), serde_json::to_value(&summary)?);
+            }
+
+            if is_unsynced {
+                let freshness = crate::model::SourceFreshness {
+                    fresh: Some(false),
+                    generation_id: Some(self.lease.generation_id),
+                    reason: unsynced_state,
+                    verified_age_ms: Some(0),
+                };
+                object.insert("source_freshness".into(), serde_json::to_value(freshness)?);
+            } else if is_dirty {
                 object.insert(
-                    "walk_incomplete".into(),
-                    serde_json::Value::String(combined),
+                    "source_freshness".into(),
+                    serde_json::to_value(self.delta_source_freshness())?,
                 );
             }
         }
-        if self.has_delta_changes() && !object.contains_key("source_freshness") {
-            object.insert(
-                "source_freshness".into(),
-                serde_json::to_value(self.delta_source_freshness())?,
+
+        let freshness_override = if lane_stale {
+            Some(Some(false))
+        } else {
+            Some(None)
+        };
+        let verdict = crate::contract::derive_store_json_health_with_freshness(
+            self.base_store(),
+            &self.worktree_root,
+            value,
+            freshness_override,
+        );
+        if value.is_object() {
+            crate::contract::stamp_json_index_health(
+                value,
+                &self.worktree_root,
+                Some(verdict.clone()),
             );
         }
+        Ok(verdict)
+    }
+
+    /// Put [`Self::incompleteness_reason`], structured `honesty`, stacked
+    /// `source_freshness`, `index_state`, and `recovery_action` on a lane
+    /// answer's JSON via [`Self::apply_exit_gate`]. A value that is not an
+    /// object is left alone.
+    pub fn attach_incompleteness(&self, value: &mut serde_json::Value) -> Result<()> {
+        self.apply_exit_gate(value)?;
         Ok(())
     }
 
@@ -6097,6 +6177,370 @@ impl StackedStore {
             needs_rebase: dirty_files > self.lease.rebases_after_dirty_files
                 || delta_bytes > self.lease.rebases_after_delta_bytes,
         })
+    }
+
+    /// Evaluate worktree freshness and index health for this stacked lane using
+    /// the shared evaluator consumed by both MCP and CLI `status`.
+    pub fn evaluate_status(&self, no_freshness_walk: bool) -> StackedStatusEvaluation {
+        evaluate_stacked_status(self, no_freshness_walk)
+    }
+}
+
+/// Default wall-clock budget for each git call made during stacked `status`
+/// freshness verification, keeping MCP and CLI status calls bounded even when
+/// git is slow.
+pub const STACKED_STATUS_FRESHNESS_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+const BASE_FRESHNESS_WALK_SKIPPED_CLAUSE: &str =
+    "source freshness unverified: skipped by --no-freshness-walk";
+
+/// Result of evaluating a stacked worktree's freshness and index health from a
+/// single shared owner used by both MCP (`devmap-serve`) and CLI (`devmap-cli`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackedStatusEvaluation {
+    pub stacked: Option<StackedStatus>,
+    pub unsynced_count: usize,
+    pub pending_delta_count: usize,
+    pub is_fresh: bool,
+    pub source_freshness: crate::model::SourceFreshness,
+    pub source_freshness_verified: Option<bool>,
+    pub degraded_reason: Option<String>,
+    pub index_state: devmap_store::IndexState,
+    pub recovery_action: Option<devmap_store::RecoveryAction>,
+}
+
+fn stacked_sync_recovery_action(st: &StackedStatus) -> devmap_store::RecoveryAction {
+    if st.needs_rebase {
+        devmap_store::RecoveryAction::new(
+            "devmap build --manifest",
+            "Stacked worktree delta exceeds rebase thresholds; run `devmap build --manifest` for a standalone index.",
+        )
+    } else {
+        devmap_store::RecoveryAction::new(
+            "devmap seed --sync-delta",
+            "Sync unsynced worktree edits into the stacked delta (`devmap seed --sync-delta`), or run `devmap build --manifest` for full cross-file resolution.",
+        )
+    }
+}
+
+fn strip_base_freshness_walk_skipped(reason: Option<&str>) -> Option<String> {
+    let raw = reason?;
+    let kept: Vec<&str> = raw
+        .split("; ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != BASE_FRESHNESS_WALK_SKIPPED_CLAUSE)
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
+/// Evaluate stacked worktree status and freshness with the default bounded git
+/// deadline ([`STACKED_STATUS_FRESHNESS_DEADLINE`]).
+///
+/// Read-only and side-effect free: never mutates `base.sqlite` or `delta.sqlite`
+/// and never runs automatic delta syncing.
+pub fn evaluate_stacked_status(
+    stacked: &StackedStore,
+    no_freshness_walk: bool,
+) -> StackedStatusEvaluation {
+    evaluate_stacked_status_within(
+        stacked,
+        no_freshness_walk,
+        STACKED_STATUS_FRESHNESS_DEADLINE,
+    )
+}
+
+/// Like [`evaluate_stacked_status`], with an explicit per-git-call wall-clock
+/// deadline (capped by `GIT_BOUNDS.deadline`).
+pub fn evaluate_stacked_status_within(
+    stacked: &StackedStore,
+    no_freshness_walk: bool,
+    deadline: std::time::Duration,
+) -> StackedStatusEvaluation {
+    let st = match stacked.status() {
+        Ok(st) => st,
+        Err(err) => {
+            let reason = format!("stacked worktree status unreadable: {err:#}");
+            return StackedStatusEvaluation {
+                stacked: None,
+                unsynced_count: 0,
+                pending_delta_count: 0,
+                is_fresh: false,
+                source_freshness: crate::model::SourceFreshness::unverified(reason.clone()),
+                source_freshness_verified: None,
+                degraded_reason: Some(reason),
+                index_state: devmap_store::IndexState::Degraded,
+                recovery_action: Some(devmap_store::RecoveryAction::new(
+                    "devmap seed --stacked",
+                    "Stacked worktree state is unreadable; run `devmap seed --stacked` or `devmap build --manifest`.",
+                )),
+            };
+        }
+    };
+
+    let delta_pending = st.dirty_files.saturating_add(st.tombstoned_files);
+
+    // Read-only probe of `delta.sqlite` when open so unreadable or poisoned
+    // delta handles surface as degraded instead of falsely ready.
+    if let Err(err) = stacked.delta_data_version() {
+        let reason = format!("stacked worktree delta.sqlite unreadable: {err:#}");
+        return StackedStatusEvaluation {
+            stacked: Some(st.clone()),
+            unsynced_count: 0,
+            pending_delta_count: delta_pending,
+            is_fresh: false,
+            source_freshness: crate::model::SourceFreshness {
+                fresh: None,
+                generation_id: Some(st.base_generation_id),
+                reason: Some(reason.clone()),
+                verified_age_ms: None,
+            },
+            source_freshness_verified: None,
+            degraded_reason: Some(reason),
+            index_state: devmap_store::IndexState::Degraded,
+            recovery_action: Some(devmap_store::RecoveryAction::new(
+                "devmap seed --stacked",
+                "Stacked worktree delta.sqlite is unreadable; re-seed with `devmap seed --stacked` or rebuild standalone with `devmap build --manifest`.",
+            )),
+        };
+    }
+
+    if no_freshness_walk {
+        let reason =
+            "stacked worktree freshness unverified: skipped by --no-freshness-walk".to_string();
+        let source_freshness = if stacked.has_delta_changes() {
+            stacked.delta_source_freshness()
+        } else {
+            crate::model::SourceFreshness {
+                fresh: None,
+                generation_id: Some(st.base_generation_id),
+                reason: Some(reason.clone()),
+                verified_age_ms: None,
+            }
+        };
+        let recovery = stacked_sync_recovery_action(&st);
+        return StackedStatusEvaluation {
+            stacked: Some(st),
+            unsynced_count: 0,
+            pending_delta_count: delta_pending,
+            is_fresh: false,
+            source_freshness,
+            source_freshness_verified: None,
+            degraded_reason: Some(reason),
+            index_state: devmap_store::IndexState::Degraded,
+            recovery_action: Some(recovery),
+        };
+    }
+
+    match stacked.unsynced_paths_within(deadline) {
+        Err(err) => {
+            let reason = format!("cannot verify stacked worktree freshness: {err:#}");
+            StackedStatusEvaluation {
+                stacked: Some(st.clone()),
+                unsynced_count: 0,
+                pending_delta_count: delta_pending,
+                is_fresh: false,
+                source_freshness: crate::model::SourceFreshness {
+                    fresh: None,
+                    generation_id: Some(st.base_generation_id),
+                    reason: Some(reason.clone()),
+                    verified_age_ms: None,
+                },
+                source_freshness_verified: None,
+                degraded_reason: Some(reason),
+                index_state: devmap_store::IndexState::Degraded,
+                recovery_action: Some(devmap_store::RecoveryAction::new(
+                    "devmap build --manifest",
+                    "Could not verify stacked worktree freshness via git; run `devmap seed --sync-delta` or `devmap build --manifest`.",
+                )),
+            }
+        }
+        Ok(unsynced) if !unsynced.is_empty() => {
+            let unsynced_count = unsynced.len();
+            let shown: Vec<&str> = unsynced.iter().take(5).map(String::as_str).collect();
+            let reason = format!(
+                "{unsynced_count} unsynced edited file(s) in stacked worktree ({}{}); run `devmap seed --sync-delta` or `devmap build --manifest`",
+                shown.join(", "),
+                if unsynced_count > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
+            let recovery = stacked_sync_recovery_action(&st);
+            StackedStatusEvaluation {
+                stacked: Some(st.clone()),
+                unsynced_count,
+                pending_delta_count: delta_pending.saturating_add(unsynced_count),
+                is_fresh: false,
+                source_freshness: crate::model::SourceFreshness {
+                    fresh: Some(false),
+                    generation_id: Some(st.base_generation_id),
+                    reason: Some(reason),
+                    verified_age_ms: Some(0),
+                },
+                source_freshness_verified: Some(false),
+                degraded_reason: None,
+                index_state: devmap_store::IndexState::Stale,
+                recovery_action: Some(recovery),
+            }
+        }
+        Ok(_) if stacked.has_delta_changes() => StackedStatusEvaluation {
+            stacked: Some(st),
+            unsynced_count: 0,
+            pending_delta_count: delta_pending,
+            is_fresh: false,
+            source_freshness: stacked.delta_source_freshness(),
+            source_freshness_verified: None,
+            degraded_reason: None,
+            index_state: devmap_store::IndexState::Stale,
+            recovery_action: Some(devmap_store::RecoveryAction::new(
+                "devmap build --manifest",
+                "Stacked worktree has synced delta edits over the immutable base; run `devmap build --manifest` for a standalone index with full cross-file resolution.",
+            )),
+        },
+        Ok(_) => StackedStatusEvaluation {
+            stacked: Some(st.clone()),
+            unsynced_count: 0,
+            pending_delta_count: 0,
+            is_fresh: true,
+            source_freshness: crate::contract::status_source_freshness(
+                Some(true),
+                Some(st.base_generation_id),
+                None,
+            ),
+            source_freshness_verified: Some(true),
+            degraded_reason: None,
+            index_state: devmap_store::IndexState::Ready,
+            recovery_action: None,
+        },
+    }
+}
+
+impl StackedStatusEvaluation {
+    /// Apply this stacked worktree evaluation onto a base-store status JSON
+    /// object so MCP (`devmap-serve`) and CLI (`devmap-cli`) emit identical
+    /// `stacked`, `pending_count`, `is_fresh`, `source_freshness`,
+    /// `degraded_reason`, `index_state`, and `recovery_action` fields.
+    pub fn apply_to_status_object(
+        &self,
+        obj: &mut serde_json::Map<String, serde_json::Value>,
+        worktree_root: &Path,
+        unapplied_empty: bool,
+    ) -> Result<()> {
+        if let Some(st) = &self.stacked {
+            obj.insert("stacked".into(), serde_json::to_value(st)?);
+        }
+        let base_pending = obj
+            .get("pending_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        obj.insert(
+            "pending_count".into(),
+            serde_json::json!(base_pending.saturating_add(self.pending_delta_count as u64)),
+        );
+
+        let base_degraded = strip_base_freshness_walk_skipped(
+            obj.get("degraded_reason")
+                .and_then(serde_json::Value::as_str),
+        );
+        let combined_degraded =
+            devmap_analyze::combine_reasons(base_degraded, self.degraded_reason.clone());
+        obj.insert(
+            "degraded_reason".into(),
+            match &combined_degraded {
+                Some(reason) => serde_json::json!(reason),
+                None => serde_json::Value::Null,
+            },
+        );
+
+        let generation_id = obj
+            .get("generation_id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let search_index_damaged = obj
+            .get("search_index_damaged")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let rebuild_required = obj
+            .get("rebuild_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let schema_outdated = obj
+            .get("schema_outdated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let analyzer_freshness = obj
+            .get("analyzer_freshness")
+            .and_then(serde_json::Value::as_bool);
+
+        let effective_is_fresh = self.is_fresh
+            && generation_id.is_some()
+            && base_pending == 0
+            && !search_index_damaged
+            && !rebuild_required
+            && !schema_outdated
+            && analyzer_freshness == Some(true)
+            && combined_degraded.is_none()
+            && unapplied_empty;
+
+        obj.insert("is_fresh".into(), serde_json::json!(effective_is_fresh));
+        obj.insert(
+            "source_freshness".into(),
+            serde_json::to_value(&self.source_freshness)?,
+        );
+        obj.insert(
+            "source_freshness_verified".into(),
+            serde_json::json!(self.source_freshness_verified),
+        );
+
+        let (base_state, base_recovery) = crate::contract::status_index_health(
+            true,
+            schema_outdated,
+            generation_id,
+            effective_is_fresh,
+            search_index_damaged,
+            rebuild_required,
+            combined_degraded.as_deref(),
+            Some(worktree_root),
+        );
+        let base_rank = crate::contract::index_state_rank(base_state);
+        let eval_rank = crate::contract::index_state_rank(self.index_state);
+        let (final_state, final_recovery) = if eval_rank > base_rank {
+            (
+                self.index_state,
+                self.recovery_action.clone().or(base_recovery),
+            )
+        } else if eval_rank == base_rank {
+            if self.index_state.is_ready() {
+                (devmap_store::IndexState::Ready, None)
+            } else {
+                (
+                    self.index_state,
+                    self.recovery_action.clone().or(base_recovery),
+                )
+            }
+        } else {
+            (
+                base_state,
+                base_recovery.or_else(|| self.recovery_action.clone()),
+            )
+        };
+
+        obj.insert(
+            "index_state".into(),
+            serde_json::json!(final_state.as_str()),
+        );
+        if !final_state.is_ready() {
+            if let Some(action) = final_recovery {
+                obj.insert("recovery_action".into(), serde_json::to_value(action)?);
+            } else {
+                obj.remove("recovery_action");
+            }
+        } else {
+            obj.remove("recovery_action");
+        }
+        Ok(())
     }
 }
 
@@ -10575,6 +11019,10 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) unlocated: Vec<Unlocated>,
     /// Changed files the index leaves out by its own rules.
     pub(crate) excluded: BTreeSet<String>,
+    /// The target changes committed files under a tool state directory. They are
+    /// in no other field, so a check on paths alone cannot call this target
+    /// disjoint from another one.
+    pub(crate) dropped_state_paths: bool,
     pub(crate) truncated: bool,
 }
 
@@ -10719,6 +11167,11 @@ struct Renames {
 /// complete.
 const TARGET_RENAME_LIMIT: usize = 1_000;
 
+/// Single-flight per-key cache slot for [`BaseHistory`]: two concurrent workers
+/// requesting the same `merge_base` (or `(merge_base, path)`) serialize only on
+/// that key while independent keys run in parallel.
+type SingleFlightMap<K, V> = std::sync::Mutex<HashMap<K, Arc<std::sync::Mutex<Option<Arc<V>>>>>>;
+
 /// What the base did since the targets left it, asked of git once for each merge
 /// base. An answer git failed to give is kept as well, so the targets that share
 /// it do not each wait for it again.
@@ -10729,10 +11182,10 @@ pub(crate) struct BaseHistory<'a> {
     deadline: Option<std::time::Instant>,
     cancel: &'a crate::cancel::Cancel,
     policy: devmap_extract::languages::PathPolicy,
-    changes: HashMap<String, std::result::Result<BaseChanges, String>>,
-    renames: HashMap<String, std::result::Result<Renames, String>>,
+    changes: SingleFlightMap<String, std::result::Result<BaseChanges, String>>,
+    renames: SingleFlightMap<String, std::result::Result<Renames, String>>,
     /// What a file of a merge base declares, by both.
-    names_at_fork: HashMap<(String, String), Arc<NamesAtFork>>,
+    names_at_fork: SingleFlightMap<(String, String), NamesAtFork>,
 }
 
 /// The names of a file that the merge base holds and the base does not.
@@ -10763,10 +11216,22 @@ impl<'a> BaseHistory<'a> {
             deadline,
             cancel,
             policy: devmap_extract::languages::PathPolicy::from_env(),
-            changes: HashMap::new(),
-            renames: HashMap::new(),
-            names_at_fork: HashMap::new(),
+            changes: std::sync::Mutex::new(HashMap::new()),
+            renames: std::sync::Mutex::new(HashMap::new()),
+            names_at_fork: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn slot_for<K: Eq + std::hash::Hash, V>(
+        map: &SingleFlightMap<K, V>,
+        key: K,
+    ) -> Arc<std::sync::Mutex<Option<Arc<V>>>> {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
+        )
     }
 
     fn is_out_of_time(&self) -> bool {
@@ -10775,51 +11240,55 @@ impl<'a> BaseHistory<'a> {
     }
 
     /// The names `path` declares at `merge_base`, read once for all targets.
-    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &Arc<NamesAtFork> {
+    fn names_at_fork(&self, merge_base: &str, path: &str) -> Arc<NamesAtFork> {
         let key = (merge_base.to_string(), path.to_string());
-        if !self.names_at_fork.contains_key(&key) {
-            #[cfg(feature = "parse")]
-            let names = {
-                let file = read_target_file(self.repo_root, false, merge_base, path);
-                let mut names = NamesAtFork {
-                    is_unread: is_code(path),
-                    ..NamesAtFork::default()
-                };
-                if let Some(text) = file.text() {
-                    let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
-                    let parsed = devmap_extract::extract_file(path, text);
-                    let mut declared: HashSet<String> = declared_names(text, &parsed)
-                        .keys()
-                        .map(|name| leaf(name))
-                        .collect();
-                    names.is_unread = false;
-                    if unread_cause(path, false, &file, Some(&parsed)).is_some() {
-                        let more = devmap_extract::fallback::scan_declarations(path, text);
-                        // Many files share the package they belong to.
-                        let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
-                            symbol.kind != SymbolKind::Module
-                        };
-                        declared.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
-                        for_each_word_of(path, &file, text, |word| {
-                            if names.mentioned.len() < MAX_WORDS_SEARCHED {
-                                names.mentioned.insert(word.to_string());
-                            } else {
-                                names.is_unread = true;
-                            }
-                        });
-                        // Nobody knows how another file writes such a name.
-                        names.is_unread |=
-                            file.is_lossy() && declared.iter().any(|name| !name.is_ascii());
-                    }
-                    names.declared = Arc::new(declared);
-                }
-                names
-            };
-            #[cfg(not(feature = "parse"))]
-            let names = NamesAtFork::default();
-            self.names_at_fork.insert(key.clone(), Arc::new(names));
+        let slot = Self::slot_for(&self.names_at_fork, key);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Arc::clone(cached);
         }
-        &self.names_at_fork[&key]
+        #[cfg(feature = "parse")]
+        let names = {
+            let file = read_target_file(self.repo_root, false, merge_base, path);
+            let mut names = NamesAtFork {
+                is_unread: is_code(path),
+                ..NamesAtFork::default()
+            };
+            if let Some(text) = file.text() {
+                let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
+                let parsed = devmap_extract::extract_file(path, text);
+                let mut declared: HashSet<String> = declared_names(text, &parsed)
+                    .keys()
+                    .map(|name| leaf(name))
+                    .collect();
+                names.is_unread = false;
+                if unread_cause(path, false, &file, Some(&parsed)).is_some() {
+                    let more = devmap_extract::fallback::scan_declarations(path, text);
+                    // Many files share the package they belong to.
+                    let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
+                        symbol.kind != SymbolKind::Module
+                    };
+                    declared.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
+                    for_each_word_of(path, &file, text, |word| {
+                        if names.mentioned.len() < MAX_WORDS_SEARCHED {
+                            names.mentioned.insert(word.to_string());
+                        } else {
+                            names.is_unread = true;
+                        }
+                    });
+                    // Nobody knows how another file writes such a name.
+                    names.is_unread |=
+                        file.is_lossy() && declared.iter().any(|name| !name.is_ascii());
+                }
+                names.declared = Arc::new(declared);
+            }
+            names
+        };
+        #[cfg(not(feature = "parse"))]
+        let names = NamesAtFork::default();
+        let arc = Arc::new(names);
+        *guard = Some(Arc::clone(&arc));
+        arc
     }
 
     fn is_source(&self, path: &str) -> bool {
@@ -10858,30 +11327,34 @@ impl<'a> BaseHistory<'a> {
         Ok(out.stdout)
     }
 
-    fn changes(&mut self, merge_base: &str) -> Result<&std::result::Result<BaseChanges, String>> {
-        if !self.changes.contains_key(merge_base) {
-            let answer = self
-                .ask(&[RAW_DIFF, &[merge_base, self.base, "--"]].concat())
-                .map(|out| {
-                    let paths: HashMap<String, ChangedPath> =
-                        parse_raw_diff(&out).into_iter().collect();
-                    let mut added_blobs: HashMap<String, bool> = HashMap::new();
-                    for (path, change) in &paths {
-                        if let (None, Some(blob)) = (&change.old_blob, &change.new_blob) {
-                            *added_blobs.entry(blob.clone()).or_default() |= self.is_source(path);
-                        }
-                    }
-                    BaseChanges {
-                        deletions: paths.values().filter(|c| c.removed).count(),
-                        additions: paths.values().filter(|c| c.old_blob.is_none()).count(),
-                        added_blobs,
-                        paths,
-                    }
-                });
-            self.cancel.check()?;
-            self.changes.insert(merge_base.to_string(), answer);
+    fn changes(&self, merge_base: &str) -> Result<Arc<std::result::Result<BaseChanges, String>>> {
+        let slot = Self::slot_for(&self.changes, merge_base.to_string());
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
         }
-        Ok(&self.changes[merge_base])
+        let answer = self
+            .ask(&[RAW_DIFF, &[merge_base, self.base, "--"]].concat())
+            .map(|out| {
+                let paths: HashMap<String, ChangedPath> =
+                    parse_raw_diff(&out).into_iter().collect();
+                let mut added_blobs: HashMap<String, bool> = HashMap::new();
+                for (path, change) in &paths {
+                    if let (None, Some(blob)) = (&change.old_blob, &change.new_blob) {
+                        *added_blobs.entry(blob.clone()).or_default() |= self.is_source(path);
+                    }
+                }
+                BaseChanges {
+                    deletions: paths.values().filter(|c| c.removed).count(),
+                    additions: paths.values().filter(|c| c.old_blob.is_none()).count(),
+                    added_blobs,
+                    paths,
+                }
+            });
+        self.cancel.check()?;
+        let arc = Arc::new(answer);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// The renames from one commit to another that deleted and added this many
@@ -10916,25 +11389,29 @@ impl<'a> BaseHistory<'a> {
         })
     }
 
-    fn renames(&mut self, merge_base: &str) -> Result<&std::result::Result<Renames, String>> {
-        if !self.renames.contains_key(merge_base) {
-            let counts = match self.changes(merge_base)? {
-                Ok(changes) => Ok((changes.deletions, changes.additions)),
-                Err(cause) => Err(cause.clone()),
-            };
-            let answer = counts.and_then(|counts| {
-                self.renames_between(merge_base, self.base, RENAME_LIMIT, counts)
-            });
-            self.cancel.check()?;
-            self.renames.insert(merge_base.to_string(), answer);
+    fn renames(&self, merge_base: &str) -> Result<Arc<std::result::Result<Renames, String>>> {
+        let slot = Self::slot_for(&self.renames, merge_base.to_string());
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
         }
-        Ok(&self.renames[merge_base])
+        let changes_arc = self.changes(merge_base)?;
+        let counts = match changes_arc.as_ref() {
+            Ok(changes) => Ok((changes.deletions, changes.additions)),
+            Err(cause) => Err(cause.clone()),
+        };
+        let answer = counts
+            .and_then(|counts| self.renames_between(merge_base, self.base, RENAME_LIMIT, counts));
+        self.cancel.check()?;
+        let arc = Arc::new(answer);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// The files `target` moved to a path of its own, or why that is not known.
     /// Without an added file that the base does not hold there is none.
     fn moved_by_target(
-        &mut self,
+        &self,
         merge_base: &str,
         git_dir: &Path,
         target: Option<&str>,
@@ -10971,14 +11448,15 @@ impl<'a> BaseHistory<'a> {
     /// Whether the base has the file the target added at `path`, with the same
     /// content. A file of a worktree has no blob, so it is read.
     fn holds(
-        &mut self,
+        &self,
         merge_base: &str,
         git_dir: &Path,
         is_worktree: bool,
         path: &str,
         added: &ChangedPath,
     ) -> Result<bool> {
-        let in_base = match self.changes(merge_base)? {
+        let changes_arc = self.changes(merge_base)?;
+        let in_base = match changes_arc.as_ref() {
             Ok(changes) => changes
                 .paths
                 .get(path)
@@ -11015,7 +11493,7 @@ impl<'a> BaseHistory<'a> {
 
     /// Whether the base changed `path` to what the target changed it to.
     fn ends_alike(
-        &mut self,
+        &self,
         merge_base: &str,
         git_dir: &Path,
         is_worktree: bool,
@@ -11025,7 +11503,8 @@ impl<'a> BaseHistory<'a> {
         if self.base == merge_base {
             return Ok(false);
         }
-        let in_base = match self.changes(merge_base)? {
+        let changes_arc = self.changes(merge_base)?;
+        let in_base = match changes_arc.as_ref() {
             Ok(changes) => changes.paths.get(path).map(ChangedPath::end),
             Err(_) => None,
         };
@@ -11040,12 +11519,13 @@ impl<'a> BaseHistory<'a> {
     /// Where the base has `path` of `merge_base`. The renames, which git finds by
     /// comparing whole files, are asked for only when the base deleted a file
     /// that is source or can have become it.
-    fn locate(&mut self, merge_base: &str, path: &str) -> Result<InBase> {
+    fn locate(&self, merge_base: &str, path: &str) -> Result<InBase> {
         if self.base == merge_base {
             return Ok(InBase::SamePath);
         }
         let is_source = self.is_source(path);
-        match self.changes(merge_base)? {
+        let changes_arc = self.changes(merge_base)?;
+        match changes_arc.as_ref() {
             Err(cause) => return Ok(InBase::Unknown(cause.clone())),
             Ok(changes) => match changes.paths.get(path) {
                 Some(change) if change.removed => {
@@ -11056,7 +11536,8 @@ impl<'a> BaseHistory<'a> {
                 _ => return Ok(InBase::SamePath),
             },
         }
-        Ok(match self.renames(merge_base)? {
+        let renames_arc = self.renames(merge_base)?;
+        Ok(match renames_arc.as_ref() {
             Err(cause) => InBase::Unknown(cause.clone()),
             Ok(renames) => match renames.moved.get(path) {
                 Some(new_path) => InBase::MovedTo(new_path.clone()),
@@ -11099,6 +11580,280 @@ fn checked_out_submodule(worktree: &Path, merge_base: &str, path: &str) -> Optio
         .lines()
         .find_map(|line| line.strip_prefix("+Subproject commit "))?;
     is_commit_sha(commit).then(|| commit.to_string())
+}
+
+/// Batch-reads git blob objects via a single `git cat-file --batch` invocation.
+///
+/// Returns a map from OID to `Some(bytes)` (blob content) or `None` (missing,
+/// non-blob, or larger than `GIT_BOUNDS.stdout_cap`). If `stdout` was truncated
+/// mid-stream, OIDs after the truncation point are omitted so callers fall back
+/// to per-file `git show`.
+fn batch_read_git_blobs(
+    git_dir: &Path,
+    oids: &[&str],
+    deadline: Option<std::time::Instant>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<HashMap<String, Option<Vec<u8>>>> {
+    use devmap_extract::subprocess::{git, run_bounded_with_stdin_until, Bounds};
+    let mut unique: Vec<&str> = Vec::with_capacity(oids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(oids.len());
+    for &oid in oids {
+        if !oid.is_empty() && !oid.contains(['\n', '\r']) && seen.insert(oid) {
+            unique.push(oid);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    cancel.check()?;
+    let remaining = match deadline {
+        Some(dl) => dl
+            .saturating_duration_since(std::time::Instant::now())
+            .min(GIT_BOUNDS.deadline),
+        None => GIT_BOUNDS.deadline,
+    };
+    if remaining.is_zero() {
+        return Ok(HashMap::new());
+    }
+    let mut stdin_buf = String::with_capacity(unique.len() * 42);
+    for oid in &unique {
+        stdin_buf.push_str(oid);
+        stdin_buf.push('\n');
+    }
+    let Ok(mut cmd) = git(git_dir, ["cat-file", "--batch"]) else {
+        return Ok(HashMap::new());
+    };
+    let bounds = Bounds {
+        deadline: remaining,
+        ..GIT_BOUNDS
+    };
+    let captured =
+        match run_bounded_with_stdin_until(&mut cmd, stdin_buf.as_bytes(), bounds, || {
+            cancel.is_cancelled()
+        }) {
+            Ok(out) => out,
+            Err(devmap_extract::subprocess::Failure::Cancelled { .. }) => {
+                cancel.check()?;
+                return Ok(HashMap::new());
+            }
+            Err(_) => return Ok(HashMap::new()),
+        };
+    if !captured.status.success() {
+        return Ok(HashMap::new());
+    }
+    Ok(parse_cat_file_batch_output(&captured.stdout))
+}
+
+fn parse_cat_file_batch_output(stdout: &[u8]) -> HashMap<String, Option<Vec<u8>>> {
+    let mut out = HashMap::new();
+    let mut pos = 0usize;
+    while pos < stdout.len() {
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header_bytes = &stdout[pos..pos + nl_rel];
+        pos += nl_rel + 1;
+        let Ok(header) = std::str::from_utf8(header_bytes) else {
+            break;
+        };
+        let mut parts = header.split_ascii_whitespace();
+        let Some(oid) = parts.next() else {
+            break;
+        };
+        let Some(second) = parts.next() else {
+            break;
+        };
+        if second == "missing" || second == "ambiguous" {
+            out.insert(oid.to_string(), None);
+            continue;
+        }
+        let Some(size_str) = parts.next() else {
+            break;
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        if size > GIT_BOUNDS.stdout_cap {
+            out.insert(oid.to_string(), None);
+            match pos.checked_add(size).and_then(|end| end.checked_add(1)) {
+                Some(next) if next <= stdout.len() => {
+                    pos = next;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        let Some(end) = pos.checked_add(size) else {
+            break;
+        };
+        let Some(next) = end.checked_add(1) else {
+            break;
+        };
+        if next > stdout.len() {
+            break;
+        }
+        if second == "blob" {
+            out.insert(oid.to_string(), Some(stdout[pos..end].to_vec()));
+        } else {
+            out.insert(oid.to_string(), None);
+        }
+        pos = next;
+    }
+    out
+}
+
+#[cfg(feature = "parse")]
+fn target_file_from_bytes(bytes: Option<&[u8]>) -> TargetFile {
+    #[cfg(test)]
+    TARGET_READS.with(|reads| reads.set(reads.get() + 1));
+    let Some(bytes) = bytes else {
+        return TargetFile::Unreadable;
+    };
+    if bytes.contains(&0) {
+        return TargetFile::Unreadable;
+    }
+    String::from_utf8(bytes.to_vec()).map_or(TargetFile::Unreadable, TargetFile::Text)
+}
+
+/// Runs a single per-target `git diff --unified=0 --no-color` (chunked by path
+/// count) and parses old-side hunk headers per file path.
+///
+/// Paths that git C-quotes or whose section contains non-UTF-8 bytes are left
+/// out of the returned map so the caller falls back to per-file `old_side_hunks`.
+fn batch_old_side_hunks(
+    git_dir: &Path,
+    is_worktree: bool,
+    merge_base: &str,
+    target: &str,
+    paths: &[&str],
+    deadline: Option<std::time::Instant>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Option<HashMap<String, Vec<crate::overlay::OldSideHunk>>>> {
+    use devmap_extract::subprocess::{git, run_bounded_with_stdin_until, Bounds};
+    const DIFF_PATH_CHUNK: usize = 200;
+    if paths.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let mut combined: HashMap<String, Vec<crate::overlay::OldSideHunk>> =
+        HashMap::with_capacity(paths.len());
+    for chunk in paths.chunks(DIFF_PATH_CHUNK) {
+        cancel.check()?;
+        let remaining = match deadline {
+            Some(dl) => dl
+                .saturating_duration_since(std::time::Instant::now())
+                .min(GIT_BOUNDS.deadline),
+            None => GIT_BOUNDS.deadline,
+        };
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(16 + chunk.len());
+        args.extend_from_slice(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--no-renames",
+            "--unified=0",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            merge_base,
+        ]);
+        if !is_worktree {
+            args.push(target);
+        }
+        args.push("--");
+        args.extend_from_slice(chunk);
+
+        let Ok(mut cmd) = git(git_dir, args.iter().copied()) else {
+            return Ok(None);
+        };
+        let bounds = Bounds {
+            deadline: remaining,
+            ..GIT_BOUNDS
+        };
+        let captured =
+            match run_bounded_with_stdin_until(&mut cmd, &[], bounds, || cancel.is_cancelled()) {
+                Ok(out) => out,
+                Err(devmap_extract::subprocess::Failure::Cancelled { .. }) => {
+                    cancel.check()?;
+                    return Ok(None);
+                }
+                Err(_) => return Ok(None),
+            };
+        if !captured.status.success() || captured.stdout_truncated {
+            return Ok(None);
+        }
+        parse_multi_file_old_side_ranges(&captured.stdout, &mut combined);
+    }
+    Ok(Some(combined))
+}
+
+fn parse_same_path_diff_git_header(rest: &str) -> Option<&str> {
+    if rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() < 5 || bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mid = bytes.len() / 2;
+    if bytes[mid] != b' ' {
+        return None;
+    }
+    let a_part = rest.get(..mid)?.strip_prefix("a/")?;
+    let b_part = rest.get(mid + 1..)?.strip_prefix("b/")?;
+    (a_part == b_part).then_some(a_part)
+}
+
+fn parse_multi_file_old_side_ranges(
+    stdout: &[u8],
+    out: &mut HashMap<String, Vec<crate::overlay::OldSideHunk>>,
+) {
+    let mut current_path: Option<String> = None;
+    let mut current_invalid_utf8 = false;
+    for raw_line in stdout.split(|&b| b == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_bytes.starts_with(b"diff --git ") {
+            if current_invalid_utf8 {
+                if let Some(ref prev) = current_path {
+                    out.remove(prev);
+                }
+            }
+            current_invalid_utf8 = false;
+            current_path = std::str::from_utf8(&line_bytes[b"diff --git ".len()..])
+                .ok()
+                .and_then(parse_same_path_diff_git_header)
+                .map(str::to_owned);
+            if let Some(ref path) = current_path {
+                out.entry(path.clone()).or_default();
+            }
+            continue;
+        }
+        if current_path.is_none() || current_invalid_utf8 {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            current_invalid_utf8 = true;
+            continue;
+        };
+        if line.starts_with("@@") {
+            if let Some(ref path) = current_path {
+                let mut hunks = crate::overlay::parse_old_side_ranges(line);
+                if let Some(entry) = out.get_mut(path) {
+                    entry.append(&mut hunks);
+                }
+            }
+        }
+    }
+    if current_invalid_utf8 {
+        if let Some(ref prev) = current_path {
+            out.remove(prev);
+        }
+    }
 }
 
 /// The merge-base lines `target` changed in `rel_path`, which it has at
@@ -11549,7 +12304,7 @@ pub(crate) fn collect_target_dirty_nodes(
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
     target: &str,
-    history: &mut BaseHistory<'_>,
+    history: &BaseHistory<'_>,
 ) -> Result<TargetDirtyCollection> {
     let (repo_root, base_ref, cancel) = (history.repo_root, history.base, history.cancel);
     let target_path = Path::new(target);
@@ -11629,6 +12384,7 @@ pub(crate) fn collect_target_dirty_nodes(
         delta_map.extend(parse_raw_diff(&diff_out));
     }
 
+    let changed_before_filter = delta_map.len();
     delta_map.retain(|path, _| {
         !devmap_extract::paths::STATE_DIR_NAMES
             .iter()
@@ -11636,6 +12392,7 @@ pub(crate) fn collect_target_dirty_nodes(
             && path != ".gitpulse"
             && !path.starts_with(".gitpulse/")
     });
+    let dropped_state_paths = delta_map.len() != changed_before_filter;
 
     let mut deltas: Vec<(String, ChangedPath)> = delta_map.into_iter().collect();
     deltas.sort_by(|a, b| a.0.cmp(&b.0));
@@ -11738,7 +12495,66 @@ pub(crate) fn collect_target_dirty_nodes(
     let deletions = held_deltas.len() + deltas.iter().filter(|(_, change)| change.removed).count();
     let mut moved_by_target = None;
 
-    for (rel_path, mut change) in deltas.into_iter().chain(held_deltas) {
+    // Pre-fetch all needed base and (non-worktree) target blobs in a single
+    // `git cat-file --batch` invocation, and pre-fetch unified=0 diff hunks
+    // in a single per-target `git diff` invocation.
+    let ordered_deltas: Vec<(String, ChangedPath)> =
+        deltas.into_iter().chain(held_deltas).collect();
+    let batched_blobs: HashMap<String, Option<Vec<u8>>> = {
+        let mut oids: Vec<&str> = Vec::with_capacity(ordered_deltas.len() * 2);
+        for (_, change) in &ordered_deltas {
+            if change.is_submodule || change.was_submodule {
+                continue;
+            }
+            if change.kind != ConflictDeltaKind::Added {
+                if let Some(old_oid) = change.old_blob.as_deref() {
+                    oids.push(old_oid);
+                }
+            }
+            #[cfg(feature = "parse")]
+            if !is_worktree && !change.removed {
+                if let Some(new_oid) = change.new_blob.as_deref() {
+                    oids.push(new_oid);
+                }
+            }
+        }
+        batch_read_git_blobs(git_dir, &oids, history.deadline, cancel)?
+    };
+    let batched_hunks: Option<HashMap<String, Vec<crate::overlay::OldSideHunk>>> = {
+        let diff_paths: Vec<&str> = ordered_deltas
+            .iter()
+            .filter(|(_, change)| {
+                if change.kind == ConflictDeltaKind::Added
+                    || change.is_submodule
+                    || change.was_submodule
+                {
+                    return false;
+                }
+                // Skip files whose pre-fetched base blob is binary/non-UTF-8
+                // so `--text` does not inflate the batched diff output.
+                if let Some(old_oid) = change.old_blob.as_deref() {
+                    if let Some(Some(bytes)) = batched_blobs.get(old_oid) {
+                        if bytes.contains(&0) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .map(|(path, _)| path.as_str())
+            .collect();
+        batch_old_side_hunks(
+            git_dir,
+            is_worktree,
+            &merge_base_sha,
+            target,
+            &diff_paths,
+            history.deadline,
+            cancel,
+        )?
+    };
+
+    for (rel_path, mut change) in ordered_deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
@@ -11794,7 +12610,18 @@ pub(crate) fn collect_target_dirty_nodes(
             delta.path_ends.insert(rel_path.clone(), path_end);
             #[cfg(feature = "parse")]
             {
-                let file = read_target_file(git_dir, is_worktree, target, &rel_path);
+                let file = if !is_worktree {
+                    match change
+                        .new_blob
+                        .as_deref()
+                        .and_then(|oid| batched_blobs.get(oid))
+                    {
+                        Some(entry) => target_file_from_bytes(entry.as_deref()),
+                        None => read_target_file(git_dir, is_worktree, target, &rel_path),
+                    }
+                } else {
+                    read_target_file(git_dir, is_worktree, target, &rel_path)
+                };
                 let parsed = match &file {
                     TargetFile::Text(text) => {
                         Some(extract_target_delta_for_added(&rel_path, text, &mut delta))
@@ -11860,7 +12687,7 @@ pub(crate) fn collect_target_dirty_nodes(
             let mut is_kept = Ok(false);
             if new_names.has_own_file {
                 let at_fork = history.names_at_fork(&merge_base_sha, &rel_path);
-                is_kept = Ok(new_names.keep_one_of(&rel_path, at_fork));
+                is_kept = Ok(new_names.keep_one_of(&rel_path, &at_fork));
             }
             if is_kept == Ok(false) && in_base == InBase::Deleted {
                 let moved = match &moved_by_target {
@@ -11916,11 +12743,21 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
-        let spec = format!("{merge_base_sha}:{rel_path}");
-        let base_blob = run_git_checked(git_dir, &["show", &spec]).ok();
+        let base_blob = match change
+            .old_blob
+            .as_deref()
+            .and_then(|oid| batched_blobs.get(oid))
+        {
+            Some(entry) => entry.clone(),
+            None => {
+                let spec = format!("{merge_base_sha}:{rel_path}");
+                run_git_checked(git_dir, &["show", &spec]).ok()
+            }
+        };
         let base_identity = base_blob
             .as_deref()
             .map(devmap_extract::source_identity_bytes);
+        let base_is_indexed_content = rows.first().map(|row| row.content_hash) == base_identity;
         let base_is_binary = base_blob.as_deref().is_some_and(|bytes| bytes.contains(&0));
         let is_utf_16 = base_blob
             .as_deref()
@@ -11940,7 +12777,21 @@ pub(crate) fn collect_target_dirty_nodes(
             .and_then(|bytes| String::from_utf8(bytes).ok());
 
         #[cfg(feature = "parse")]
-        let target_file = read_target_file(git_dir, is_worktree, target, &target_path);
+        let target_file = if !is_worktree {
+            let target_oid = if target_path == rel_path {
+                change.new_blob.as_deref()
+            } else {
+                additions
+                    .get(&target_path)
+                    .and_then(|moved| moved.new_blob.as_deref())
+            };
+            match target_oid.and_then(|oid| batched_blobs.get(oid)) {
+                Some(entry) => target_file_from_bytes(entry.as_deref()),
+                None => read_target_file(git_dir, is_worktree, target, &target_path),
+            }
+        } else {
+            read_target_file(git_dir, is_worktree, target, &target_path)
+        };
         #[cfg(feature = "parse")]
         let target_source_opt = match &target_file {
             TargetFile::Text(text) => Some(text.as_str()),
@@ -11953,7 +12804,32 @@ pub(crate) fn collect_target_dirty_nodes(
         let parsed_pair: Option<(Extraction, Extraction)> =
             match (base_source_opt.as_deref(), target_source_opt) {
                 (Some(base_source), Some(target_source)) => {
-                    let base_ext = devmap_extract::extract_file(&graph_path, base_source);
+                    let cached_base = if base_is_indexed_content {
+                        base_identity.and_then(|content_hash| {
+                            let language =
+                                devmap_extract::languages::detect_language(Path::new(&graph_path));
+                            let key = devmap_extract::cache::CacheKey::for_content_hash(
+                                language,
+                                content_hash,
+                            );
+                            store
+                                .try_get_cached_extraction_for_path(&graph_path, &key)
+                                .ok()
+                                .flatten()
+                                .filter(|ext| ext.file_path == graph_path)
+                                .map(|mut ext| {
+                                    devmap_extract::restamp_declaration_hashes(
+                                        base_source,
+                                        &mut ext,
+                                    );
+                                    ext
+                                })
+                        })
+                    } else {
+                        None
+                    };
+                    let base_ext = cached_base
+                        .unwrap_or_else(|| devmap_extract::extract_file(&graph_path, base_source));
                     let target_ext = devmap_extract::extract_file(&graph_path, target_source);
                     extract_target_delta_from_extractions(
                         &graph_path,
@@ -12072,19 +12948,39 @@ pub(crate) fn collect_target_dirty_nodes(
                         _ => parsed_pair,
                     };
                     #[cfg(feature = "parse")]
-                    let names = changed_symbols_by_text(
-                        &named_in,
-                        base_source_opt.as_deref(),
-                        parsed_pair.as_ref(),
-                        old_side_hunks(
+                    let hunks_owned: Option<Vec<crate::overlay::OldSideHunk>>;
+                    #[cfg(feature = "parse")]
+                    let hunks_slice = if target_path == rel_path {
+                        if let Some(hunks) = batched_hunks.as_ref().and_then(|m| m.get(&rel_path)) {
+                            Some(hunks.as_slice())
+                        } else {
+                            hunks_owned = old_side_hunks(
+                                git_dir,
+                                is_worktree,
+                                &merge_base_sha,
+                                target,
+                                &rel_path,
+                                &target_path,
+                            );
+                            hunks_owned.as_deref()
+                        }
+                    } else {
+                        hunks_owned = old_side_hunks(
                             git_dir,
                             is_worktree,
                             &merge_base_sha,
                             target,
                             &rel_path,
                             &target_path,
-                        )
-                        .as_deref(),
+                        );
+                        hunks_owned.as_deref()
+                    };
+                    #[cfg(feature = "parse")]
+                    let names = changed_symbols_by_text(
+                        &named_in,
+                        base_source_opt.as_deref(),
+                        parsed_pair.as_ref(),
+                        hunks_slice,
                     );
                     #[cfg(not(feature = "parse"))]
                     let names = BTreeSet::from([named_in.clone()]);
@@ -12117,7 +13013,6 @@ pub(crate) fn collect_target_dirty_nodes(
         // stored spans name the wrong lines. The merge-base text's own
         // extraction places the symbols there; without one, the file is
         // marked whole.
-        let base_is_indexed_content = rows.first().map(|row| row.content_hash) == base_identity;
         #[cfg(feature = "parse")]
         let respanned = if base_is_indexed_content {
             None
@@ -12159,14 +13054,33 @@ pub(crate) fn collect_target_dirty_nodes(
         };
 
         cancel.check()?;
-        let Some(hunks) = old_side_hunks(
-            git_dir,
-            is_worktree,
-            &merge_base_sha,
-            target,
-            &rel_path,
-            &target_path,
-        ) else {
+        let hunks_owned: Option<Vec<crate::overlay::OldSideHunk>>;
+        let hunks_opt = if target_path == rel_path {
+            if let Some(hunks) = batched_hunks.as_ref().and_then(|m| m.get(&rel_path)) {
+                Some(hunks.as_slice())
+            } else {
+                hunks_owned = old_side_hunks(
+                    git_dir,
+                    is_worktree,
+                    &merge_base_sha,
+                    target,
+                    &rel_path,
+                    &target_path,
+                );
+                hunks_owned.as_deref()
+            }
+        } else {
+            hunks_owned = old_side_hunks(
+                git_dir,
+                is_worktree,
+                &merge_base_sha,
+                target,
+                &rel_path,
+                &target_path,
+            );
+            hunks_owned.as_deref()
+        };
+        let Some(hunks) = hunks_opt else {
             insert_file_wide_nodes(
                 lookup,
                 &graph_path,
@@ -12190,7 +13104,7 @@ pub(crate) fn collect_target_dirty_nodes(
             let on_unplaced = crate::overlay::resolve_hunk_touched_symbols_detailed(
                 base_source,
                 &on_base.unplaced,
-                &hunks,
+                hunks,
             );
             if !on_unplaced.matched.is_empty() {
                 insert_file_wide_nodes(
@@ -12206,7 +13120,7 @@ pub(crate) fn collect_target_dirty_nodes(
         }
 
         let hunk_res =
-            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, span_rows, &hunks);
+            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, span_rows, hunks);
         if hunk_res.has_unparsed {
             insert_file_wide_nodes(
                 lookup,
@@ -12344,6 +13258,7 @@ pub(crate) fn collect_target_dirty_nodes(
         unindexed,
         unlocated,
         excluded,
+        dropped_state_paths,
         truncated,
     })
 }
@@ -12546,9 +13461,9 @@ fn query_semantic_conflicts_with_git_program(
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let mut history = BaseHistory::new(base_history_git, repo_root, &base_sha, None, cancel);
-    let col_a = collect_target_dirty_nodes(store, &lookup, target_a, &mut history)?;
-    let col_b = collect_target_dirty_nodes(store, &lookup, target_b, &mut history)?;
+    let history = BaseHistory::new(base_history_git, repo_root, &base_sha, None, cancel);
+    let col_a = collect_target_dirty_nodes(store, &lookup, target_a, &history)?;
+    let col_b = collect_target_dirty_nodes(store, &lookup, target_b, &history)?;
     let unread = [
         unread_next_to_a_repeat(&col_a.delta, &col_b.delta),
         unread_next_to_a_repeat(&col_b.delta, &col_a.delta),
@@ -12620,8 +13535,8 @@ pub(crate) mod tests {
         cancel: &crate::cancel::Cancel,
     ) -> Result<TargetDirtyCollection> {
         let git = std::ffi::OsStr::new("git");
-        let mut history = BaseHistory::new(git, repo_root, base_ref, None, cancel);
-        super::collect_target_dirty_nodes(store, lookup, target, &mut history)
+        let history = BaseHistory::new(git, repo_root, base_ref, None, cancel);
+        super::collect_target_dirty_nodes(store, lookup, target, &history)
     }
 
     /// `with_fake_git` replaces `PATH` for the whole process, so every test that
@@ -18215,10 +19130,14 @@ pub(crate) mod tests {
             walk.contains("no delta.sqlite yet") && walk.contains("src/b.rs"),
             "{walk}"
         );
-        assert!(
-            answer.get("source_freshness").is_none(),
-            "a lane with no delta changes is the base's own answer: {answer}"
-        );
+        let caveats = answer["honesty"]["caveats"]
+            .as_array()
+            .expect("honesty.caveats");
+        assert_eq!(caveats.len(), 2, "{answer}");
+        assert_eq!(caveats[1]["category"], "overlay", "{answer}");
+        assert_eq!(answer["source_freshness"]["fresh"], false, "{answer}");
+        assert_eq!(answer["index_state"], "stale", "{answer}");
+        assert!(answer["recovery_action"].is_object(), "{answer}");
 
         a3_sync(&lane);
         let synced = StackedStore::open(&lane).unwrap();
@@ -18230,13 +19149,23 @@ pub(crate) mod tests {
                 .is_some_and(|r| r.contains("stacked delta file(s)")),
             "{bare}"
         );
-        let mut stamped = serde_json::json!({"source_freshness": {"fresh": true}});
+        assert_eq!(bare["index_state"], "stale", "{bare}");
+        assert!(bare["recovery_action"].is_object(), "{bare}");
+        let mut stamped =
+            serde_json::json!({"index_state": "ready", "source_freshness": {"fresh": true}});
         synced.attach_incompleteness(&mut stamped).unwrap();
-        assert_eq!(
-            stamped["source_freshness"],
-            serde_json::json!({"fresh": true}),
-            "an answer that already carries a stamp keeps it"
+        assert!(
+            stamped["source_freshness"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("stacked delta file(s)")),
+            "dirty stacked lane must replace donor source_freshness: {stamped}"
         );
+        assert_eq!(
+            stamped["source_freshness"]["fresh"],
+            serde_json::Value::Null
+        );
+        assert_eq!(stamped["index_state"], "stale", "{stamped}");
+        assert!(stamped["recovery_action"].is_object(), "{stamped}");
         let mut not_an_object = serde_json::json!([1, 2]);
         synced.attach_incompleteness(&mut not_an_object).unwrap();
         assert_eq!(not_an_object, serde_json::json!([1, 2]));
@@ -24785,7 +25714,13 @@ pub fn beta(y: i32) -> i32 {
                 .is_some(),
             "expected QueryCancelled, got: {err:#}"
         );
-        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 7);
+        let got = checks.load(std::sync::atomic::Ordering::SeqCst);
+        // With 2 targets collected in parallel, the peer worker in flight can observe
+        // cancellation on its next check after check #7 trips, so at most 7 + 1 checks run.
+        assert!(
+            (7..=8).contains(&got),
+            "parallel merge_queue_plan workers must stop immediately on cancel; expected 7..=8 checks, got {got}"
+        );
 
         let _ = remove_readonly_tree(&root);
     }
@@ -25131,7 +26066,7 @@ pub fn alpha() -> i32 {
         let cancel = crate::cancel::Cancel::new();
         let locate = |complete: bool, path: &str| {
             let git = std::ffi::OsStr::new("git");
-            let mut history = BaseHistory::new(git, Path::new("."), "base", None, &cancel);
+            let history = BaseHistory::new(git, Path::new("."), "base", None, &cancel);
             let deleted = |blob: &str| ChangedPath {
                 kind: ConflictDeltaKind::Deleted,
                 was_submodule: false,
@@ -25141,9 +26076,9 @@ pub fn alpha() -> i32 {
                 old_blob: Some(blob.to_string()),
                 new_blob: None,
             };
-            history.changes.insert(
+            history.changes.lock().unwrap().insert(
                 "fork".to_string(),
-                Ok(BaseChanges {
+                Arc::new(std::sync::Mutex::new(Some(Arc::new(Ok(BaseChanges {
                     paths: HashMap::from([
                         ("moved.rs".to_string(), deleted("1")),
                         ("other.rs".to_string(), deleted("2")),
@@ -25152,14 +26087,14 @@ pub fn alpha() -> i32 {
                     deletions: 3,
                     additions: 1,
                     added_blobs: HashMap::from([("3".to_string(), false)]),
-                }),
+                }))))),
             );
-            history.renames.insert(
+            history.renames.lock().unwrap().insert(
                 "fork".to_string(),
-                Ok(Renames {
+                Arc::new(std::sync::Mutex::new(Some(Arc::new(Ok(Renames {
                     moved: HashMap::from([("moved.rs".to_string(), "new.rs".to_string())]),
                     complete,
-                }),
+                }))))),
             );
             history.locate("fork", path).unwrap()
         };
@@ -25237,21 +26172,21 @@ pub fn alpha() -> i32 {
         let git = std::ffi::OsStr::new("git");
         let base = git_head_sha(&anchor).unwrap();
 
-        let mut history = BaseHistory::new(git, &anchor, &base, None, &cancel);
+        let history = BaseHistory::new(git, &anchor, &base, None, &cancel);
         TARGET_READS.with(std::cell::Cell::take);
-        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut history).unwrap();
+        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &history).unwrap();
         assert!(!col.truncated);
         // The 20 files, and the two deleted ones as they were.
         assert!(TARGET_READS.with(std::cell::Cell::take) <= 22);
         // The next target asks for the deleted ones no more.
-        super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut history).unwrap();
+        super::collect_target_dirty_nodes(&store, &lookup, "lane", &history).unwrap();
         assert!(TARGET_READS.with(std::cell::Cell::take) <= 20);
 
         let mut late = BaseHistory::new(git, &anchor, &base, None, &cancel);
         let merge_base = col.merge_base_sha;
         assert!(late.locate(&merge_base, "gone-a.rs").unwrap() == InBase::Deleted);
         late.deadline = Some(std::time::Instant::now());
-        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut late).unwrap();
+        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &late).unwrap();
         assert!(
             col.truncated,
             "what was not looked at is not reported as checked"
@@ -25382,8 +26317,8 @@ pub fn alpha() -> i32 {
             let script = root.join(format!("git-{target}"));
             fs::write(&script, format!("#!/bin/sh\n{body}\nexec git \"$@\"\n")).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-            let mut history = BaseHistory::new(script.as_os_str(), &anchor, &base, None, &cancel);
-            super::collect_target_dirty_nodes(&store, &lookup, target, &mut history).unwrap()
+            let history = BaseHistory::new(script.as_os_str(), &anchor, &base, None, &cancel);
+            super::collect_target_dirty_nodes(&store, &lookup, target, &history).unwrap()
         };
 
         let anchor_path = anchor.display();
@@ -25532,6 +26467,104 @@ pub fn third() -> i32 {
             broken.contains("first") && broken.contains("second") && broken.contains("third"),
             "an unplaceable base text marks the file whole: {report:?}"
         );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn evaluate_stacked_status_covers_clean_unsynced_synced_no_walk_and_git_failure() {
+        let root = temp_repo_dir("stacked-eval-status");
+        let anchor = root.join("anchor");
+        let lane = root.join("lane");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        run_git_ok(
+            &anchor,
+            &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+        );
+        index_tree(&anchor, &["src/a.rs"]);
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // 1. Clean lane: ready and fresh.
+        let stacked = StackedStore::open(&lane).unwrap();
+        let clean = evaluate_stacked_status(&stacked, false);
+        assert_eq!(clean.index_state, devmap_store::IndexState::Ready);
+        assert!(clean.is_fresh);
+        assert_eq!(clean.unsynced_count, 0);
+        assert_eq!(clean.pending_delta_count, 0);
+        assert_eq!(clean.source_freshness.fresh, Some(true));
+        assert!(clean.degraded_reason.is_none());
+        assert!(clean.recovery_action.is_none());
+
+        // 2. Unsynced edit: stale, is_fresh=false, pending includes unsynced, recovery suggests sync-delta.
+        fs::write(lane.join("src/a.rs"), "pub fn alpha() -> i32 { 2 }\n").unwrap();
+        let unsynced = evaluate_stacked_status(&stacked, false);
+        assert_eq!(unsynced.index_state, devmap_store::IndexState::Stale);
+        assert!(!unsynced.is_fresh);
+        assert_eq!(unsynced.unsynced_count, 1);
+        assert_eq!(unsynced.pending_delta_count, 1);
+        assert_eq!(unsynced.source_freshness.fresh, Some(false));
+        assert!(unsynced.degraded_reason.is_none());
+        assert_eq!(
+            unsynced
+                .recovery_action
+                .as_ref()
+                .map(|r| r.command.as_str()),
+            Some("devmap seed --sync-delta")
+        );
+
+        // 3. no_freshness_walk=true: skips git walk, never reports is_fresh=true, degrades cleanly.
+        let no_walk = evaluate_stacked_status(&stacked, true);
+        assert_eq!(no_walk.index_state, devmap_store::IndexState::Degraded);
+        assert!(!no_walk.is_fresh);
+        assert_eq!(no_walk.unsynced_count, 0);
+        assert_eq!(no_walk.source_freshness.fresh, None);
+        assert!(no_walk
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("--no-freshness-walk")));
+        assert!(no_walk.recovery_action.is_some());
+
+        // 4. Synced delta edit: reports delta_source_freshness and non-zero pending_delta_count.
+        drop(stacked);
+        {
+            let mut writer = StackedStore::open(&lane).unwrap();
+            writer.sync_file_from_disk("src/a.rs").unwrap();
+        }
+        let stacked_synced = StackedStore::open(&lane).unwrap();
+        let synced = evaluate_stacked_status(&stacked_synced, false);
+        assert_eq!(synced.index_state, devmap_store::IndexState::Stale);
+        assert!(!synced.is_fresh);
+        assert_eq!(synced.unsynced_count, 0);
+        assert_eq!(synced.pending_delta_count, 1);
+        assert_eq!(
+            synced.source_freshness,
+            stacked_synced.delta_source_freshness()
+        );
+        assert_eq!(
+            synced.recovery_action.as_ref().map(|r| r.command.as_str()),
+            Some("devmap build --manifest")
+        );
+
+        // 5. Git failure during unsynced_paths_within: degraded with degraded_reason and recovery_action.
+        fs::write(
+            lane.join(".git"),
+            "gitdir: /nonexistent/devmap-broken-gitdir\n",
+        )
+        .unwrap();
+        let git_err = evaluate_stacked_status(&stacked_synced, false);
+        assert_eq!(git_err.index_state, devmap_store::IndexState::Degraded);
+        assert!(!git_err.is_fresh);
+        assert_eq!(git_err.source_freshness.fresh, None);
+        assert!(git_err
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cannot verify stacked worktree freshness")));
+        assert!(git_err.recovery_action.is_some());
 
         let _ = remove_readonly_tree(&root);
     }

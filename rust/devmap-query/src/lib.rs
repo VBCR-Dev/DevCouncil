@@ -16,6 +16,7 @@ pub mod architecture;
 mod artifact_load;
 pub mod artifacts;
 pub mod ast;
+pub mod audit_source;
 pub mod block_layout;
 pub mod bounded;
 #[cfg(feature = "parse")]
@@ -101,6 +102,7 @@ pub use artifacts::{
     GuideRefreshMode, NoopArtifactHooks, UnrenewedExports,
 };
 pub use ask::*;
+pub use audit_source::AuditSource;
 pub use bounded::{
     bounded_reason, bounded_text, is_agent_unsafe, is_bidi_control, MAX_REASON_COMPONENT_BYTES,
 };
@@ -113,7 +115,7 @@ pub use code_graph::{
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
-    diff_check_stacked, diff_check_store, is_diff_check_eligible, DiffCheckDegraded,
+    diff_check, diff_check_stacked, diff_check_store, is_diff_check_eligible, DiffCheckDegraded,
     DiffCheckFinding, DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
 };
 pub use diff_fingerprint::{
@@ -242,6 +244,10 @@ pub use rung::{
 pub use scope::{
     missing_kind_message, NameQueryFilter, ResolvedScope, ScopeReport, SymbolScope,
     MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
+};
+pub use stacked::{
+    evaluate_stacked_status, evaluate_stacked_status_within, StackedStatusEvaluation,
+    STACKED_STATUS_FRESHNESS_DEADLINE,
 };
 
 /// Human-readable JSON type label (`"null"`, `"boolean"`, `"number"`, `"string"`,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import inspect
 from pathlib import Path
 from typing import Any, Callable
 
@@ -120,6 +121,7 @@ def detect_repo_language(root: Path, explicit: str | None = None, def_file: str 
             "js": "javascript",
             "jsx": "javascript",
             "c++": "cpp",
+            "kt": "kotlin",
             "rb": "ruby",
         }
         return alias_map.get(norm, norm)
@@ -133,6 +135,7 @@ def detect_repo_language(root: Path, explicit: str | None = None, def_file: str 
         ".js": "javascript",
         ".jsx": "javascript",
         ".java": "java",
+        ".kt": "kotlin",
         ".c": "c",
         ".cc": "cpp",
         ".cpp": "cpp",
@@ -233,7 +236,9 @@ class PeerAdapterPlugin(ABC):
         """Return the direct CLI build/index command, or None if no build step is needed."""
         return None
 
-    def search_command(self, ctx: PeerContext, query: str) -> CommandSpec | None:
+    def search_command(
+        self, ctx: PeerContext, query: str, path_prefix: str | None = None
+    ) -> CommandSpec | None:
         """Return the direct CLI search command, or None if unsupported or multi-step."""
         return None
 
@@ -277,9 +282,22 @@ class PeerAdapterPlugin(ABC):
         spec = self.build_command(ctx, cold=cold)
         return spec.argv if spec is not None else None
 
-    def search(self, ctx: PeerContext, query: str) -> list[str] | None:
+    def search(
+        self, ctx: PeerContext, query: str, path_prefix: str | None = None
+    ) -> list[str] | None:
         """Convenience returning search argv (for direct-command callers)."""
-        spec = self.search_command(ctx, query)
+        if path_prefix is not None:
+            params = inspect.signature(self.search_command).parameters
+            accepts_prefix = "path_prefix" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            spec = (
+                self.search_command(ctx, query, path_prefix=path_prefix)
+                if accepts_prefix
+                else self.search_command(ctx, query)
+            )
+        else:
+            spec = self.search_command(ctx, query)
         return spec.argv if spec is not None else None
 
     def callers(self, ctx: PeerContext, symbol: str) -> list[str] | None:
