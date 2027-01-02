@@ -1361,6 +1361,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `ParseOutcome::Partial`. An earlier payload for a valid file with more than
 /// 30,000 calls dropped tail calls and stored a synthetic `Partial` error range
 /// that marked the file opaque and logged false `ERROR/MISSING` syntax errors.
+///
+/// 162 also emits C-family header `function_declarator` prototypes as first-class
+/// `ExtractedSymbol` entries with `is_declaration: true` so header edits carry
+/// normal symbol spans and `devmap-resolve` can link prototypes to `.c`
+/// definitions via `EdgeKind::Defines` and resolve `#include`-scoped calls.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "162";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
