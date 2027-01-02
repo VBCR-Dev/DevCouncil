@@ -39,6 +39,8 @@ import tempfile
 import time
 import urllib.parse
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -54,9 +56,116 @@ ABLATION_ARMS = (
     "manvi_no_devmap",
     "manvi_no_devcouncil",
     "manvi_bare_llm",
+    "manvi_lappi_enforce",
+    "manvi_lappi_shadow",
     "lappi_pr_first_pass",
     "lappi_pr_plus_manvi_full",
 )
+MANVI_ARMS = frozenset(
+    {
+        "manvi_work_review_pr",
+        "manvi_full",
+        "manvi_no_devmap",
+        "manvi_no_devcouncil",
+        "manvi_bare_llm",
+        "manvi_lappi_enforce",
+        "manvi_lappi_shadow",
+        "lappi_pr_plus_manvi_full",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ManviExecutionProfile:
+    """Declarative execution profile binding provider, egress class, credentials, and spend cap."""
+
+    provider: str
+    egress_class: str
+    required_egress_consent: str | None
+    allowed_credential_prefixes: tuple[str, ...]
+    requires_positive_spend_cap: bool
+
+
+MANVI_EXECUTION_PROFILES: dict[str, ManviExecutionProfile] = {
+    "local": ManviExecutionProfile(
+        provider="local",
+        egress_class="loopback",
+        required_egress_consent=None,
+        allowed_credential_prefixes=(),
+        requires_positive_spend_cap=False,
+    ),
+    "bedrock": ManviExecutionProfile(
+        provider="bedrock",
+        egress_class="aws_bedrock",
+        required_egress_consent="aws_bedrock",
+        allowed_credential_prefixes=("AWS_",),
+        requires_positive_spend_cap=True,
+    ),
+    "anthropic": ManviExecutionProfile(
+        provider="anthropic",
+        egress_class="anthropic_api",
+        required_egress_consent="anthropic_api",
+        allowed_credential_prefixes=("ANTHROPIC_",),
+        requires_positive_spend_cap=True,
+    ),
+}
+
+
+def resolve_manvi_profile(
+    provider: str,
+    *,
+    allow_egress: str = "",
+    max_spend_usd: float | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[ManviExecutionProfile, float | None]:
+    """Validate and resolve a Manvi execution profile, failing closed on missing consent, spend cap, or credentials."""
+    key = str(provider or "local").strip().lower()
+    profile = MANVI_EXECUTION_PROFILES.get(key)
+    if profile is None:
+        valid = ", ".join(sorted(MANVI_EXECUTION_PROFILES))
+        raise ValueError(f"unknown Manvi execution profile {provider!r}; valid profiles: {valid}")
+
+    consent = str(allow_egress or "").strip()
+    if profile.required_egress_consent is None:
+        if consent:
+            raise ValueError(
+                f"local profile is offline loopback and does not accept --allow-egress={consent!r}"
+            )
+    else:
+        if consent != profile.required_egress_consent:
+            raise ValueError(
+                f"profile {profile.provider!r} requires explicit --allow-egress={profile.required_egress_consent!r} "
+                f"(got {consent!r})"
+            )
+
+    validated_spend: float | None = None
+    if max_spend_usd is not None:
+        try:
+            spend_val = float(max_spend_usd)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid --max-spend-usd value: {max_spend_usd!r}") from exc
+        if math.isnan(spend_val) or math.isinf(spend_val) or spend_val <= 0.0:
+            raise ValueError(f"--max-spend-usd must be a positive finite number (got {max_spend_usd!r})")
+        validated_spend = spend_val
+    elif profile.requires_positive_spend_cap:
+        raise ValueError(
+            f"hosted profile {profile.provider!r} requires a positive --max-spend-usd spend cap"
+        )
+
+    if profile.allowed_credential_prefixes:
+        env_src = os.environ if environ is None else environ
+        has_cred = any(
+            k.startswith(pref) and str(v).strip() != ""
+            for k, v in env_src.items()
+            for pref in profile.allowed_credential_prefixes
+        )
+        if not has_cred:
+            prefixes = ", ".join(f"{p}*" for p in profile.allowed_credential_prefixes)
+            raise ValueError(
+                f"hosted profile {profile.provider!r} requires matching provider credentials ({prefixes})"
+            )
+
+    return profile, validated_spend
 LOCAL_ARMS = V1_LOCAL_ARMS + ABLATION_ARMS
 COMPETITOR_ARMS = (
     "coderabbit",
@@ -388,9 +497,20 @@ def verify_bundle_sha256(bundle_path: Path, expected_sha256: str) -> tuple[bool,
 def _isolated_subprocess_env(
     extra_env: dict[str, str] | None = None,
     sandbox_home: Path | None = None,
+    allowed_credential_prefixes: tuple[str, ...] = (),
 ) -> dict[str, str]:
-    """Construct a network-isolated, credential-scrubbed environment for offline live runs."""
-    scrub_prefixes = ("AWS_", "ANTHROPIC_", "OPENAI_", "GITHUB_", "GH_", "GOOGLE_", "AZURE_")
+    """Construct a network-isolated, credential-scrubbed environment for live runs.
+
+    Always scrubs GITHUB_*, GH_*, OPENAI_*, GOOGLE_*, AZURE_*, and proxy variables.
+    AWS_* and ANTHROPIC_* are also scrubbed unless explicitly permitted by a
+    validated hosted execution profile via `allowed_credential_prefixes`.
+    """
+    always_scrub_prefixes = ("OPENAI_", "GITHUB_", "GH_", "GOOGLE_", "AZURE_")
+    conditional_cred_prefixes = ("AWS_", "ANTHROPIC_")
+    allowed = tuple(allowed_credential_prefixes)
+    scrub_prefixes = always_scrub_prefixes + tuple(
+        pref for pref in conditional_cred_prefixes if pref not in allowed
+    )
     scrub_exact = {
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -399,6 +519,7 @@ def _isolated_subprocess_env(
         "https_proxy",
         "all_proxy",
         "MANVI_PR_REVIEW_ALLOW_EGRESS",
+        "LAPPI_SOCKET",
     }
     env: dict[str, str] = {}
     for key, val in os.environ.items():
@@ -798,15 +919,58 @@ def map_manvi_severity(severity: Any, category: str = "", confidence: str = "") 
     return None
 
 
+def _count_pr_gate_comments(payload: dict[str, Any]) -> int:
+    """Count deterministic `source == 'pr_gate'` comments kept separate from model findings."""
+    comments = payload.get("comments")
+    if not isinstance(comments, list):
+        return 0
+    return sum(
+        1
+        for item in comments
+        if isinstance(item, dict) and str(item.get("source") or "").strip().lower() == "pr_gate"
+    )
+
+
+def _parse_lappi_first_pass(payload: dict[str, Any], *, has_defects: bool) -> dict[str, Any]:
+    """Extract structured first-pass escalation and miss telemetry from PRReviewResult.lappi_first_pass."""
+    fp = payload.get("lappi_first_pass")
+    if not isinstance(fp, dict):
+        return {}
+    status = str(fp.get("status") or "").strip().lower()
+    if status not in ("passed", "escalated"):
+        return {"lappi_first_pass": fp}
+    shadow = bool(fp.get("shadow"))
+    if shadow:
+        # In shadow mode Manvi always routes to full review (escalated=True, reason="shadow_mode");
+        # status=="escalated" records whether Lappi-PR itself would have escalated.
+        first_pass_escalated = status == "escalated"
+    else:
+        first_pass_escalated = bool(fp.get("escalated"))
+    missed_raw = fp.get("missed_finding")
+    if isinstance(missed_raw, bool):
+        first_pass_missed = missed_raw
+    else:
+        first_pass_missed = (not first_pass_escalated) and has_defects
+    return {
+        "first_pass_escalated": first_pass_escalated,
+        "first_pass_missed": first_pass_missed,
+        "lappi_first_pass": fp,
+    }
+
+
 def _adapt_manvi_findings_detailed(
     payload: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], int, list[str], list[dict[str, Any]]]:
-    """Translate `manvi review --json` PRReviewResult into benchmark findings with structured rejection diagnostics."""
+    """Translate `manvi review --json` PRReviewResult into benchmark findings with structured rejection diagnostics.
+
+    Model findings are read solely from `review_record.findings`; `payload.comments`
+    (which carries `source == "pr_gate"` inline comments without quotes) is never used as a fallback.
+    """
     unanchored_ids = {str(fid) for fid in (payload.get("unanchored_findings") or []) if fid}
     review_record = payload.get("review_record") if isinstance(payload.get("review_record"), dict) else {}
     raw_findings = review_record.get("findings")
-    if not isinstance(raw_findings, list) or not raw_findings:
-        raw_findings = payload.get("comments") if isinstance(payload.get("comments"), list) else []
+    if not isinstance(raw_findings, list):
+        raw_findings = []
 
     adapted: list[dict[str, Any]] = []
     rejected = 0
@@ -1310,8 +1474,12 @@ def _run_live_manvi(
     timeout_s: float,
     sandbox_home: Path,
     manvi_provider: str = "local",
+    allow_egress: str = "",
+    max_spend_usd: float | None = None,
     no_devmap: bool = False,
     no_devcouncil: bool = False,
+    lappi_mode: str = "",
+    lappi_socket: str = "",
     manvi_local_base_url: str = "http://127.0.0.1:8000/v1",
     manvi_local_model: str = "",
     manvi_local_context_window: int = 32768,
@@ -1321,6 +1489,39 @@ def _run_live_manvi(
 ) -> dict[str, Any]:
     """Invoke live `manvi review --json` inside an isolated sandbox with zero regex fallback."""
     t0 = time.perf_counter()
+    try:
+        profile, validated_spend = resolve_manvi_profile(
+            manvi_provider,
+            allow_egress=allow_egress,
+            max_spend_usd=max_spend_usd,
+        )
+    except ValueError as exc:
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:InvalidManviProfile",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    normalized_lappi_mode = str(lappi_mode or "").strip().lower()
+    if normalized_lappi_mode in ("enforce", "shadow") and not str(lappi_socket or "").strip():
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:LappiSocketRequired",
+            errors=[f"arm {arm!r} (--lappi-mode {normalized_lappi_mode}) requires --lappi-socket / LAPPI_SOCKET"],
+            elapsed_s=time.perf_counter() - t0,
+        )
+
     cmd = [
         manvi_bin,
         "review",
@@ -1334,16 +1535,24 @@ def _run_live_manvi(
         "--timeout",
         f"{max(1, int(math.ceil(timeout_s)))}s",
     ]
+    if profile.required_egress_consent:
+        cmd.extend(["--allow-egress", profile.required_egress_consent])
+    if validated_spend is not None:
+        cmd.extend(["--max-spend-usd", f"{validated_spend:g}"])
     if no_devmap:
         cmd.append("--no-devmap")
     if no_devcouncil:
         cmd.append("--no-devcouncil")
+    if normalized_lappi_mode:
+        cmd.extend(["--lappi-mode", normalized_lappi_mode])
 
     extra_env: dict[str, str] = {
-        "MANVI_PR_REVIEW_PROVIDER": manvi_provider,
-        "MANVI_PR_REVIEW_ALLOW_EGRESS": "",
+        "MANVI_PR_REVIEW_PROVIDER": profile.provider,
+        "MANVI_PR_REVIEW_ALLOW_EGRESS": profile.required_egress_consent or "",
     }
-    if str(manvi_provider or "").strip().lower() == "local":
+    if normalized_lappi_mode in ("enforce", "shadow") and str(lappi_socket or "").strip():
+        extra_env["LAPPI_SOCKET"] = str(lappi_socket).strip()
+    if profile.provider == "local":
         try:
             _, local_env = _write_manvi_local_config(
                 sandbox_home=sandbox_home,
@@ -1374,6 +1583,7 @@ def _run_live_manvi(
     env = _isolated_subprocess_env(
         extra_env=extra_env,
         sandbox_home=sandbox_home,
+        allowed_credential_prefixes=profile.allowed_credential_prefixes,
     )
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
@@ -1447,6 +1657,7 @@ def _run_live_manvi(
         )
 
     adapted, pre_rejected, pre_reasons, rejected_details = _adapt_manvi_findings_detailed(payload)
+    pr_gate_comments_count = _count_pr_gate_comments(payload)
     scored = score_pr_findings(adapted, case["ground_truth_defects"])
     scored["rejected_findings"] += pre_rejected
     scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
@@ -1461,6 +1672,22 @@ def _run_live_manvi(
     tokens_used = int(budget.get("input_tokens", 0) or 0) + int(budget.get("output_tokens", 0) or 0)
     review_nano = budget.get("review_nano_usd")
     cost_usd = 0.0 if (budget.get("unpriced") or review_nano is None) else float(review_nano) / 1e9
+
+    provider_info = payload.get("provider") if isinstance(payload.get("provider"), dict) else {}
+    observed_provider = str(provider_info.get("name") or profile.provider)
+    observed_egress_class = str(provider_info.get("endpoint_class") or profile.egress_class)
+    review_record = payload.get("review_record") if isinstance(payload.get("review_record"), dict) else {}
+    observed_models = sorted(
+        {
+            str(r.get("model")).strip()
+            for r in (review_record.get("reviewers") or [])
+            if isinstance(r, dict) and str(r.get("model") or "").strip()
+        }
+    )
+    lappi_fields = _parse_lappi_first_pass(
+        payload,
+        has_defects=len(case.get("ground_truth_defects") or []) > 0,
+    )
 
     return {
         "arm": arm,
@@ -1482,7 +1709,13 @@ def _run_live_manvi(
         "cost_usd": round(cost_usd, 8),
         "raw_findings_count": len(adapted) + pre_rejected,
         "findings_count": len(adapted),
+        "pr_gate_comments_count": pr_gate_comments_count,
         "rejected_finding_details": rejected_details,
+        "observed_provider": observed_provider,
+        "observed_egress_class": observed_egress_class,
+        "observed_models": observed_models,
+        "lappi_mode": normalized_lappi_mode or "off",
+        **lappi_fields,
         **scored,
     }
 
@@ -1914,6 +2147,10 @@ def _run_live_lappi_plus_manvi(
     timeout_s: float,
     sandbox_home: Path,
     manvi_provider: str = "local",
+    allow_egress: str = "",
+    max_spend_usd: float | None = None,
+    lappi_mode: str = "enforce",
+    arm: str = "lappi_pr_plus_manvi_full",
     manvi_local_base_url: str = "http://127.0.0.1:8000/v1",
     manvi_local_model: str = "",
     manvi_local_context_window: int = 32768,
@@ -1921,25 +2158,10 @@ def _run_live_lappi_plus_manvi(
     dcverify_bin: str | None = None,
     devcouncil_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Run Lappi-PR first pass; escalate to live `manvi_full` only when Lappi does not clear the PR."""
-    lappi_rec, escalated = _run_live_lappi_first_pass(
-        arm="lappi_pr_plus_manvi_full",
-        lappi_socket=lappi_socket,
-        case=case,
-        diff_text=diff_text,
-        rep=rep,
-        rng_seed=rng_seed,
-        timeout_s=timeout_s,
-    )
-    if lappi_rec["status"] != "ok":
-        return lappi_rec
-
-    if not escalated:
-        # Short-circuited as clean by Lappi-PR; 0 findings emitted, any real defects are FN + first-pass miss.
-        return lappi_rec
-
-    manvi_rec = _run_live_manvi(
-        arm="lappi_pr_plus_manvi_full",
+    """Run native `manvi review --lappi-mode <mode>` with `LAPPI_SOCKET` and parse `lappi_first_pass` directly."""
+    _ = diff_text
+    return _run_live_manvi(
+        arm=arm,
         manvi_bin=manvi_bin,
         worktree_dir=worktree_dir,
         case=case,
@@ -1948,6 +2170,10 @@ def _run_live_lappi_plus_manvi(
         timeout_s=timeout_s,
         sandbox_home=sandbox_home,
         manvi_provider=manvi_provider,
+        allow_egress=allow_egress,
+        max_spend_usd=max_spend_usd,
+        lappi_mode=lappi_mode,
+        lappi_socket=lappi_socket,
         manvi_local_base_url=manvi_local_base_url,
         manvi_local_model=manvi_local_model,
         manvi_local_context_window=manvi_local_context_window,
@@ -1955,12 +2181,6 @@ def _run_live_lappi_plus_manvi(
         dcverify_bin=dcverify_bin,
         devcouncil_bin=devcouncil_bin,
     )
-    manvi_rec["wall_clock_latency_s"] = round(
-        float(lappi_rec["wall_clock_latency_s"]) + float(manvi_rec["wall_clock_latency_s"]), 6
-    )
-    manvi_rec["first_pass_escalated"] = True
-    manvi_rec["first_pass_missed"] = False
-    return manvi_rec
 
 
 def _run_live_dcverify(
@@ -2538,6 +2758,8 @@ ABLATION_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("devmap", "manvi_full", "manvi_no_devmap"),
     ("devcouncil", "manvi_full", "manvi_no_devcouncil"),
     ("lappi_pr", "lappi_pr_plus_manvi_full", "manvi_full"),
+    ("lappi_pr_enforce", "manvi_lappi_enforce", "manvi_full"),
+    ("lappi_pr_shadow", "manvi_lappi_shadow", "manvi_full"),
     ("full_vs_bare_llm", "manvi_full", "manvi_bare_llm"),
 )
 
@@ -2616,7 +2838,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--manvi-provider",
         type=str,
         default="local",
-        help="MANVI_PR_REVIEW_PROVIDER for live Manvi runs (default: local loopback)",
+        help="Manvi execution profile / MANVI_PR_REVIEW_PROVIDER (local, bedrock, anthropic; default: local)",
+    )
+    parser.add_argument(
+        "--manvi-profile",
+        type=str,
+        default=None,
+        help="Validated Manvi execution profile (local, bedrock, anthropic); overrides --manvi-provider",
+    )
+    parser.add_argument(
+        "--allow-egress",
+        type=str,
+        default="",
+        help="Explicit egress consent class forwarded to manvi review --allow-egress (aws_bedrock or anthropic_api)",
+    )
+    parser.add_argument(
+        "--max-spend-usd",
+        type=float,
+        default=None,
+        help="Positive per-review spend cap in USD forwarded to manvi review --max-spend-usd (required for hosted profiles)",
+    )
+    parser.add_argument(
+        "--lappi-mode",
+        type=str,
+        choices=("", "off", "enforce", "shadow", "local-only"),
+        default="",
+        help="Optional default --lappi-mode for standard Manvi arms (native Lappi arms set enforce/shadow automatically)",
     )
     parser.add_argument(
         "--manvi-local-base-url",
@@ -2667,6 +2914,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _resolved_manvi_provider(args: argparse.Namespace) -> str:
+    prof = getattr(args, "manvi_profile", None)
+    if prof is not None and str(prof).strip():
+        return str(prof).strip().lower()
+    return str(getattr(args, "manvi_provider", "local") or "local").strip().lower()
+
+
 def _dispatch_live_arm(
     *,
     arm: str,
@@ -2678,85 +2932,81 @@ def _dispatch_live_arm(
     sandbox_home: Path,
 ) -> dict[str, Any]:
     """Execute one local or ablation arm in live mode with ZERO regex fallback."""
+    provider = _resolved_manvi_provider(args)
+    allow_egress = str(getattr(args, "allow_egress", "") or "")
+    max_spend_usd = getattr(args, "max_spend_usd", None)
+    default_lappi_mode = str(getattr(args, "lappi_mode", "") or "")
+    common_manvi_kwargs: dict[str, Any] = {
+        "manvi_bin": args.manvi_bin,
+        "worktree_dir": worktree_dir,
+        "case": case,
+        "rep": rep,
+        "rng_seed": args.seed,
+        "timeout_s": args.timeout,
+        "sandbox_home": sandbox_home,
+        "manvi_provider": provider,
+        "allow_egress": allow_egress,
+        "max_spend_usd": max_spend_usd,
+        "manvi_local_base_url": args.manvi_local_base_url,
+        "manvi_local_model": args.manvi_local_model,
+        "manvi_local_context_window": args.manvi_local_context_window,
+        "devmap_bin": args.devmap_bin or None,
+        "dcverify_bin": args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+        "devcouncil_bin": args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+    }
     if arm in ("manvi_work_review_pr", "manvi_full"):
         return _run_live_manvi(
             arm=arm,
-            manvi_bin=args.manvi_bin,
-            worktree_dir=worktree_dir,
-            case=case,
-            rep=rep,
-            rng_seed=args.seed,
-            timeout_s=args.timeout,
-            sandbox_home=sandbox_home,
-            manvi_provider=args.manvi_provider,
             no_devmap=False,
             no_devcouncil=False,
-            manvi_local_base_url=args.manvi_local_base_url,
-            manvi_local_model=args.manvi_local_model,
-            manvi_local_context_window=args.manvi_local_context_window,
-            devmap_bin=args.devmap_bin or None,
-            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
-            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            lappi_mode=default_lappi_mode,
+            lappi_socket=args.lappi_socket if default_lappi_mode in ("enforce", "shadow") else "",
+            **common_manvi_kwargs,
         )
     if arm == "manvi_no_devmap":
         return _run_live_manvi(
             arm=arm,
-            manvi_bin=args.manvi_bin,
-            worktree_dir=worktree_dir,
-            case=case,
-            rep=rep,
-            rng_seed=args.seed,
-            timeout_s=args.timeout,
-            sandbox_home=sandbox_home,
-            manvi_provider=args.manvi_provider,
             no_devmap=True,
             no_devcouncil=False,
-            manvi_local_base_url=args.manvi_local_base_url,
-            manvi_local_model=args.manvi_local_model,
-            manvi_local_context_window=args.manvi_local_context_window,
-            devmap_bin=args.devmap_bin or None,
-            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
-            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            lappi_mode=default_lappi_mode,
+            lappi_socket=args.lappi_socket if default_lappi_mode in ("enforce", "shadow") else "",
+            **common_manvi_kwargs,
         )
     if arm == "manvi_no_devcouncil":
         return _run_live_manvi(
             arm=arm,
-            manvi_bin=args.manvi_bin,
-            worktree_dir=worktree_dir,
-            case=case,
-            rep=rep,
-            rng_seed=args.seed,
-            timeout_s=args.timeout,
-            sandbox_home=sandbox_home,
-            manvi_provider=args.manvi_provider,
             no_devmap=False,
             no_devcouncil=True,
-            manvi_local_base_url=args.manvi_local_base_url,
-            manvi_local_model=args.manvi_local_model,
-            manvi_local_context_window=args.manvi_local_context_window,
-            devmap_bin=args.devmap_bin or None,
-            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
-            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            lappi_mode=default_lappi_mode,
+            lappi_socket=args.lappi_socket if default_lappi_mode in ("enforce", "shadow") else "",
+            **common_manvi_kwargs,
         )
     if arm == "manvi_bare_llm":
         return _run_live_manvi(
             arm=arm,
-            manvi_bin=args.manvi_bin,
-            worktree_dir=worktree_dir,
-            case=case,
-            rep=rep,
-            rng_seed=args.seed,
-            timeout_s=args.timeout,
-            sandbox_home=sandbox_home,
-            manvi_provider=args.manvi_provider,
             no_devmap=True,
             no_devcouncil=True,
-            manvi_local_base_url=args.manvi_local_base_url,
-            manvi_local_model=args.manvi_local_model,
-            manvi_local_context_window=args.manvi_local_context_window,
-            devmap_bin=args.devmap_bin or None,
-            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
-            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            lappi_mode=default_lappi_mode,
+            lappi_socket=args.lappi_socket if default_lappi_mode in ("enforce", "shadow") else "",
+            **common_manvi_kwargs,
+        )
+    if arm == "manvi_lappi_enforce":
+        return _run_live_manvi(
+            arm=arm,
+            no_devmap=False,
+            no_devcouncil=False,
+            lappi_mode="enforce",
+            lappi_socket=args.lappi_socket,
+            **common_manvi_kwargs,
+        )
+    if arm == "manvi_lappi_shadow":
+        return _run_live_manvi(
+            arm=arm,
+            no_devmap=False,
+            no_devcouncil=False,
+            lappi_mode="shadow",
+            lappi_socket=args.lappi_socket,
+            **common_manvi_kwargs,
         )
     if arm == "devcouncil_prgate":
         return _run_live_prgate(
@@ -2795,21 +3045,10 @@ def _dispatch_live_arm(
     if arm == "lappi_pr_plus_manvi_full":
         return _run_live_lappi_plus_manvi(
             lappi_socket=args.lappi_socket,
-            manvi_bin=args.manvi_bin,
-            worktree_dir=worktree_dir,
-            case=case,
             diff_text=diff_text,
-            rep=rep,
-            rng_seed=args.seed,
-            timeout_s=args.timeout,
-            sandbox_home=sandbox_home,
-            manvi_provider=args.manvi_provider,
-            manvi_local_base_url=args.manvi_local_base_url,
-            manvi_local_model=args.manvi_local_model,
-            manvi_local_context_window=args.manvi_local_context_window,
-            devmap_bin=args.devmap_bin or None,
-            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
-            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            lappi_mode="enforce",
+            arm="lappi_pr_plus_manvi_full",
+            **common_manvi_kwargs,
         )
     return _make_error_record(
         arm=arm,
@@ -2845,6 +3084,23 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         sys.stderr.write(f"error: unknown arm(s): {', '.join(unknown)}. Valid arms: {', '.join(ALL_ARMS)}\n")
         return 2
+
+    provider_name = _resolved_manvi_provider(args)
+    resolved_profile: ManviExecutionProfile
+    validated_max_spend_usd: float | None = None
+    if args.mode == "live" and any(a in MANVI_ARMS for a in requested_arms):
+        try:
+            resolved_profile, validated_max_spend_usd = resolve_manvi_profile(
+                provider_name,
+                allow_egress=args.allow_egress,
+                max_spend_usd=args.max_spend_usd,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
+    else:
+        resolved_profile = MANVI_EXECUTION_PROFILES.get(provider_name, MANVI_EXECUTION_PROFILES["local"])
+        validated_max_spend_usd = args.max_spend_usd
 
     schema_version = int(manifest.get("schema_version", 1))
     cases = manifest["cases"]
@@ -2985,6 +3241,34 @@ def main(argv: list[str] | None = None) -> int:
         rng_seed=args.seed,
     )
 
+    observed_models = sorted(
+        {
+            m
+            for rec in records
+            for m in (rec.get("observed_models") or [])
+            if isinstance(m, str) and m.strip()
+        }
+    )
+    resolved_model = (
+        observed_models[0]
+        if len(observed_models) == 1
+        else (", ".join(observed_models) if observed_models else (args.manvi_local_model or None))
+    )
+    lappi_modes_by_arm: dict[str, str] = {}
+    for arm in requested_arms:
+        if arm in ("manvi_lappi_enforce", "lappi_pr_plus_manvi_full"):
+            lappi_modes_by_arm[arm] = "enforce"
+        elif arm == "manvi_lappi_shadow":
+            lappi_modes_by_arm[arm] = "shadow"
+        elif arm in MANVI_ARMS:
+            lappi_modes_by_arm[arm] = str(args.lappi_mode or "off")
+    unique_lappi_modes = sorted(set(lappi_modes_by_arm.values()))
+    resolved_lappi_mode = (
+        unique_lappi_modes[0]
+        if len(unique_lappi_modes) == 1
+        else (",".join(unique_lappi_modes) if unique_lappi_modes else "off")
+    )
+
     summary = {
         "schema_version": schema_version,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -2995,6 +3279,14 @@ def main(argv: list[str] | None = None) -> int:
         "seed": args.seed,
         "n_boot": args.n_boot,
         "execution_mode": args.mode,
+        "provenance": {
+            "provider": resolved_profile.provider,
+            "model": resolved_model,
+            "egress_class": resolved_profile.egress_class,
+            "max_spend_usd": validated_max_spend_usd,
+            "lappi_mode": resolved_lappi_mode,
+            "lappi_modes_by_arm": lappi_modes_by_arm,
+        },
         "arms": arm_summaries,
         "ablation_lifts": ablation_lifts,
         "paired_deltas_vs_baseline": paired_deltas,
