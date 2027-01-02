@@ -933,6 +933,9 @@ pub(super) struct BlastBand {
 pub(super) struct BlastWalk {
     pub(super) seeds: Vec<(String, String)>,
     pub(super) unmatched: Vec<String>,
+    /// How many of `unmatched` are indexed files of a format that declares
+    /// nothing. They stay named in `unmatched`, and are not a coverage gap.
+    pub(super) undeclaring: usize,
     pub(super) bands: Vec<BlastBand>,
     pub(super) total_impacted: u32,
     pub(super) stop: TraversalStop,
@@ -967,14 +970,12 @@ impl BlastWalk {
             self.depth_cap,
             TRAVERSAL_MAX_NODES,
         );
-        if !self.unresolved_seeds && !self.unmatched.is_empty() {
+        let skipped = self.unmatched.len().saturating_sub(self.undeclaring);
+        if !self.unresolved_seeds && skipped > 0 {
             summary.push_coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
-                Some(self.unmatched.len()),
-                format!(
-                    "{} target(s) matched no indexed traversal start and were skipped",
-                    self.unmatched.len()
-                ),
+                Some(skipped),
+                format!("{skipped} target(s) matched no indexed traversal start and were skipped"),
             );
         }
         if let Some(gap) = &self.coverage_gap {
@@ -1723,6 +1724,7 @@ mod tests {
         let depth_walk = BlastWalk {
             seeds: vec![("src/a.rs::leaf".to_string(), "src/a.rs".to_string())],
             unmatched: Vec::new(),
+            undeclaring: 0,
             bands: Vec::new(),
             total_impacted: 0,
             stop: TraversalStop {
@@ -1751,6 +1753,7 @@ mod tests {
         let capped_walk = BlastWalk {
             seeds: vec![("src/a.rs::leaf".to_string(), "src/a.rs".to_string())],
             unmatched: vec!["src/missing.rs::nope".to_string()],
+            undeclaring: 0,
             bands: Vec::new(),
             total_impacted: 0,
             stop: TraversalStop {

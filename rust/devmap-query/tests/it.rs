@@ -50,6 +50,7 @@ mod a_wrapped_callback_is_a_function;
 mod access_hydration;
 #[cfg(feature = "parse")]
 mod affected_counts_inline_tests;
+mod affected_target_without_declarations;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;
 #[cfg(feature = "parse")]
