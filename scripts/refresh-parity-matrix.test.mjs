@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -515,4 +516,16 @@ test("normalizePeerStagesRun preserves cbm/gortex peak RSS, unchanged refresh, a
     cellOf(refreshed, "gortex", "index_build_incremental_time").summary,
     /7\.40 s cold \(min of 2\), 0\.12 s unchanged refresh \(min of 2\), 0\.39 s 1-file edit \(min of 2\) on DevCouncil/
   );
+});
+
+test("refresh CLI refuses flags that peer_stages.py has no use for", () => {
+  const script = path.join(REPO_ROOT, "scripts", "refresh-parity-matrix.mjs");
+  for (const args of [["--aa-rounds", "2"], ["--single-session"]]) {
+    const run = spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+    assert.equal(run.status, 2, `${args[0]} must be refused: ${run.stderr}`);
+    assert.match(run.stderr, new RegExp(`Unknown argument: ${args[0]}`));
+  }
+  const usage = spawnSync(process.execPath, [script], { encoding: "utf8" });
+  assert.equal(usage.status, 2);
+  assert.doesNotMatch(usage.stderr, /--aa-rounds|--single-session/);
 });

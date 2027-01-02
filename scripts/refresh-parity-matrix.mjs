@@ -1129,7 +1129,6 @@ function parseCliArgs(argv) {
     runBench: false,
     apply: false,
     dryRun: false,
-    singleSession: false,
     peersDir: "/tmp/parity-peers",
     devmapBin: path.join(REPO_ROOT, "rust", "target", "release", "devmap"),
     runDir: null,
@@ -1137,7 +1136,6 @@ function parseCliArgs(argv) {
     corpusDir: null,
     corpusName: "DevCouncil",
     repeat: 2,
-    aaRounds: 2,
     maxLoad: 6.0,
     date: new Date().toISOString().slice(0, 10),
   };
@@ -1152,7 +1150,6 @@ function parseCliArgs(argv) {
       opts.runBench = true;
       opts.apply = true;
     } else if (arg === "--dry-run") opts.dryRun = true;
-    else if (arg === "--single-session") opts.singleSession = true;
     else if (arg === "--peers-dir") opts.peersDir = argv[++i];
     else if (arg === "--devmap") opts.devmapBin = argv[++i];
     else if (arg === "--run-dir") opts.runDir = argv[++i];
@@ -1160,7 +1157,6 @@ function parseCliArgs(argv) {
     else if (arg === "--corpus-dir") opts.corpusDir = argv[++i];
     else if (arg === "--corpus-name") opts.corpusName = argv[++i];
     else if (arg === "--repeat") opts.repeat = Number(argv[++i]);
-    else if (arg === "--aa-rounds") opts.aaRounds = Number(argv[++i]);
     else if (arg === "--max-load") opts.maxLoad = Number(argv[++i]);
     else if (arg === "--date") opts.date = argv[++i];
     else {
@@ -1175,7 +1171,7 @@ function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   if (!opts.installPeers && !opts.runBench && !opts.apply) {
     console.error(
-      "Usage: node scripts/refresh-parity-matrix.mjs [--install-peers] [--run-bench] [--apply] [--all] [--peers-dir DIR] [--devmap BIN] [--out-dir DIR] [--run-dir DIR] [--corpus-dir DIR] [--corpus-name NAME] [--repeat N] [--aa-rounds N] [--max-load F] [--single-session] [--date YYYY-MM-DD] [--dry-run]"
+      "Usage: node scripts/refresh-parity-matrix.mjs [--install-peers] [--run-bench] [--apply] [--all] [--peers-dir DIR] [--devmap BIN] [--out-dir DIR] [--run-dir DIR] [--corpus-dir DIR] [--corpus-name NAME] [--repeat N] [--max-load F] [--date YYYY-MM-DD] [--dry-run]"
     );
     process.exit(2);
   }
@@ -1199,12 +1195,10 @@ function main() {
       peerBins,
       outDir,
       repeat: opts.repeat,
-      aaRounds: opts.aaRounds,
       maxLoad: opts.maxLoad,
       runDate: opts.date,
       corpusDir: opts.corpusDir,
       corpusName: opts.corpusName,
-      singleSession: opts.singleSession,
     });
     runDir = outDir;
   }

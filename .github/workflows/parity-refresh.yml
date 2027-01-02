@@ -2,7 +2,7 @@ name: Parity Matrix Refresh
 
 # Manual and monthly scheduled workflow that builds devmap from HEAD,
 # installs pinned open-source local_graph peer releases with SHA-256
-# verification, runs interleaved benchmarks via benchmarks/competition_bench.py
+# verification, runs interleaved benchmarks via benchmarks/peer_stages.py
 # into a new dated directory under benchmarks/results/competition/, updates
 # docs/parity/devmap.json, regenerates Markdown, and opens a review PR.
 #
@@ -24,7 +24,7 @@ on:
         default: "2"
         type: string
       max_load:
-        description: Hard 1-minute host load average gate for latency rounds
+        description: Load limit; divided by the CPU count it is the CPU-busy level each cycle waits for (1.0 or more never waits)
         required: false
         default: "6.0"
         type: string
