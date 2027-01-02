@@ -15,7 +15,6 @@ import (
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
-	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -26,7 +25,6 @@ var optimizedInitPackages = map[string]bool{
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap":            true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact": true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev":    true,
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi":     true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify":    true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog":           true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy":               true,

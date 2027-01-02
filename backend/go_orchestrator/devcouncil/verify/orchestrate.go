@@ -456,10 +456,6 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, rigor.skippedReason)
 	}
 
-	// Lappi, admission only: it may append advisory, non-blocking gaps and
-	// nothing else (verify/lappi.go). Nil in.Lappi — the default — skips it.
-	gaps = appendLappiAdvisory(gaps, runLappi(ctx, in, taskID, gaps))
-
 	meta.CompilerActive = false
 	meta.VerificationMode = verificationMode
 	gaps = NormalizeGaps(gaps)
@@ -1487,7 +1483,6 @@ func VerifyTaskWithOptions(ctx context.Context, root string, client *store.Clien
 		RunCommand:           runCmd,
 		Rigor:                RigorClient(root),
 		CoveragePath:         coveragePath,
-		Lappi:                LappiAsker(),
 	}
 	in.WithGitState(state)
 	began := time.Now().UTC()

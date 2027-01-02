@@ -13,7 +13,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -369,11 +368,6 @@ type Input struct {
 	// Without it, a run whose secret and stub scans never ran is degraded, not
 	// verified.
 	AllowNoRigor bool
-
-	// Lappi asks the Lappi agent about each changed file and records the
-	// exchange, as DEVCOUNCIL_LAPPI_ASK / DEVCOUNCIL_LAPPI_COLLECT say. Nil
-	// means neither. It can only add advisory, non-blocking gaps.
-	Lappi *lappi.Asker
 
 	// Sandbox names the resolved command execution sandbox ("local" by default,
 	// or the host's read-only one, "bwrap-ro" or "seatbelt-ro", when requested
