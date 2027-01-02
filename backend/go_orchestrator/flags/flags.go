@@ -120,6 +120,11 @@ type Def struct {
 	// MCP server config paths. Unlike Safety, an OperatorOnly flag does not
 	// appear in Weakened when set from operator scope or the environment.
 	OperatorOnly bool
+	// QuietTightening keeps a Safety flag out of Weakened while it stands at or
+	// stricter than its safest value: a lower delegation ceiling is no finding.
+	// Without it every move off the safest value is reported, in either
+	// direction, which is what the gate flags have always done.
+	QuietTightening bool
 	// Ladder orders a Safety flag's legal values from strictest to loosest. It
 	// is how "the repository's config may only tighten" is decided: a
 	// repository-scope value is accepted when it stands at or before the value
@@ -229,6 +234,9 @@ func (r *Registry) Define(defs ...Def) error {
 		}
 		if d.Safety && d.Mutable == AgentSettable {
 			return fmt.Errorf("flags: %q is a safety flag and cannot be agent-settable", d.Key)
+		}
+		if d.QuietTightening && !d.Safety {
+			return fmt.Errorf("flags: %q declares QuietTightening but is not a safety flag, so nothing would read it", d.Key)
 		}
 		if d.OperatorOnly && d.Mutable == AgentSettable {
 			return fmt.Errorf("flags: %q is an operator-only flag and cannot be agent-settable", d.Key)
@@ -640,7 +648,8 @@ func (r *Registry) Keys() []string {
 //
 // Note that it reports the value, not the change: a safety flag sitting on a
 // relaxed *default* is still listed. Nothing having been touched is not the
-// same as nothing having been relaxed.
+// same as nothing having been relaxed. A move to a stricter value is listed too,
+// unless the flag is marked QuietTightening.
 func (r *Registry) Weakened() []Value {
 	r.mu.RLock()
 	keys := append([]string(nil), r.order...)
@@ -661,7 +670,7 @@ func (r *Registry) Weakened() []Value {
 			safest = d.Default
 		}
 		v, err := r.Lookup(k)
-		if err != nil || atLeastAsStrict(d, v.Raw, safest) {
+		if err != nil || v.Raw == safest || d.QuietTightening && atLeastAsStrict(d, v.Raw, safest) {
 			continue
 		}
 		out = append(out, v)

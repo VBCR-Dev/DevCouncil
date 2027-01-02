@@ -299,6 +299,7 @@ func TestLadderDeclarationsAreChecked(t *testing.T) {
 		{"ladder on a non-safety flag", Def{Key: "a.mode", Kind: KindEnum, Values: modes, Ladder: modes, Default: ModeEnforce, Mutable: HumanOnly}},
 		{"bool ladder spelt loosely", Def{Key: "a.on", Kind: KindBool, Ladder: []string{"yes", "no"}, Default: "true", Mutable: HumanOnly, Safety: true}},
 		{"ladder on a string", Def{Key: "a.s", Kind: KindString, Ladder: []string{"x"}, Default: "x", Mutable: HumanOnly, Safety: true}},
+		{"quiet tightening on a non-safety flag", Def{Key: "a.n", Kind: KindInt, Default: "1", Max: 2, Mutable: HumanOnly, QuietTightening: true}},
 	} {
 		if err := New().Define(tc.def); err == nil {
 			t.Errorf("%s: Define accepted it", tc.name)

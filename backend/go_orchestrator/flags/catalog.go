@@ -318,7 +318,7 @@ func DefineHarnessFlags(r *Registry) error {
 			Key: AgentsMaxSpawnDepth, Kind: KindInt,
 			Default: strconv.Itoa(DefaultAgentsMaxSpawnDepth),
 			Min:     0, Max: MaxAgentsMaxSpawnDepth,
-			Mutable: HumanOnly, Safety: true,
+			Mutable: HumanOnly, Safety: true, QuietTightening: true,
 			Description: "Maximum sub-agent delegation depth. A ceiling in code, not a prompt instruction. " +
 				"Zero means this harness delegates nothing at all; the upper bound is " +
 				strconv.Itoa(MaxAgentsMaxSpawnDepth) + ", and a value past it is refused rather than clamped.",
@@ -327,19 +327,19 @@ func DefineHarnessFlags(r *Registry) error {
 			Key: AgentsMaxFanout, Kind: KindInt,
 			Default: strconv.Itoa(DefaultAgentsMaxFanout),
 			Min:     1, Max: MaxAgentsMaxFanout,
-			Mutable: HumanOnly, Safety: true,
+			Mutable: HumanOnly, Safety: true, QuietTightening: true,
 			Description: "Maximum concurrent sub-agents per parent, from 1 to " + strconv.Itoa(MaxAgentsMaxFanout) + ". " +
 				"This is the concurrency, not a queue depth: the pool launches one goroutine per task and refuses a " +
 				"batch wider than this, so the number is how many model turns run at once.",
 		},
 		{
 			Key: SubagentsDynamicEnabled, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
-			Mutable: HumanOnly, Safety: true,
+			Mutable: HumanOnly, Safety: true, QuietTightening: true,
 			Description: "Let a model define new subagent role types at runtime. Off refuses devcouncil_define_subagent, naming this setting; the built-in roles stay invocable, and fan-out is bounded by agents.max_fanout rather than by this.",
 		},
 		{
 			Key: MCPEnabled, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
-			Mutable: HumanOnly, Safety: true,
+			Mutable: HumanOnly, Safety: true, QuietTightening: true,
 			Description: "Discover and register Model Context Protocol (MCP 2.0 stateless) servers and Open Plugin 1.0 manifests. " +
 				"Off means no declaration file or plugin directory is read and every mcp_* tool refuses, naming this setting — " +
 				"the tools are still offered to the model, because the surface is built once and the refusal is what tells it. " +
