@@ -12,7 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readDevmapTools, readSchemaVersions, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
+import { readDevmapTools, readSchemaVersions, verifyContractGovernance, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -43,6 +43,9 @@ export function checkContracts(root = DEFAULT_ROOT) {
 
   const manifestResult = verifyManifest(pkgDir);
   errors.push(...manifestResult.errors);
+
+  const governanceResult = verifyContractGovernance(pkgDir, { repoName: "DevCouncil" });
+  errors.push(...governanceResult.errors);
 
   const pkgV1Path = path.join(pkgDir, "schema-versions", "v1.json");
   const repoV1Path = path.join(root, "protocols", "schema-versions", "v1.json");
