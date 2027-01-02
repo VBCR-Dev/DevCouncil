@@ -94,6 +94,8 @@ impl Resolver {
         self.ruby_mixin_includers.clear();
         self.import_bindings.clear();
         self.cstyle_included_files.clear();
+        self.cstyle_header_decls.clear();
+        self.cstyle_header_decls_by_name.clear();
         self.value_imports.clear();
         self.module_value_types.clear();
         self.module_value_members.clear();
@@ -848,6 +850,24 @@ impl Resolver {
             .unwrap_or_default();
         let value_names = Self::js_value_names(ext);
         for sym in &ext.symbols {
+            if sym.is_declaration {
+                if family == LangFamily::CStyle && sym.kind == SymbolKind::Function {
+                    let canonical = devmap_extract::model::cfg_canonical(
+                        sym.qualified_name.as_str(),
+                        &file_names,
+                    );
+                    self.cstyle_header_decls
+                        .entry(ext.file_path.clone())
+                        .or_default()
+                        .entry(sym.name.clone())
+                        .or_insert_with(|| canonical.to_string());
+                    self.cstyle_header_decls_by_name
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .insert((ext.file_path.clone(), canonical.to_string()));
+                }
+                continue;
+            }
             let name_id = self.interner.intern_str(&sym.name);
             let qname_id = self.interner.intern_str(&sym.qualified_name);
             if family == LangFamily::Rust {
@@ -4517,5 +4537,68 @@ mod declared_types_tests {
         // Some probes must be true, or agreement proves nothing.
         assert!(set.contains("other::Engine") && set.contains("pkg.Widget"));
         assert!(!set.contains("run") && !set.contains("Missing"));
+    }
+
+    #[test]
+    fn rust_file_is_not_opaque_for_30002_calls_or_call_cap_truncation() {
+        use devmap_extract::extract_file_with_budget;
+        use devmap_extract::model::{CallTruncation, ParseOutcome};
+        use std::time::Duration;
+
+        // Reproduce the 30,002-call threshold that previously flipped Clean -> Partial.
+        let mut source = String::from("pub fn run() {\n");
+        for _ in 0..30_002 {
+            source.push_str("helper();");
+        }
+        source.push_str("\n}\npub fn helper() {}\n");
+
+        let fresh = extract_file_with_budget("src/land_queue.rs", &source, Duration::from_secs(60));
+        assert!(matches!(fresh.parse_outcome, ParseOutcome::Clean));
+        assert_eq!(fresh.calls.len(), 30_002);
+        let stored = fresh.for_durable_store();
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(std::slice::from_ref(&fresh));
+        assert!(
+            !resolver.rust_file_is_opaque(&fresh),
+            "fresh 30,002-call Rust file must not be opaque"
+        );
+        assert!(
+            !resolver.rust_file_is_opaque(&stored),
+            "stored 30,002-call Rust file must not be opaque"
+        );
+        assert!(
+            !resolver
+                .rust_opaque_publishers
+                .contains("src/land_queue.rs"),
+            "30,002-call Rust file must not appear in rust_opaque_publishers"
+        );
+
+        // Even when a cleanly parsed file exceeds the new MAX_FILE_CALLS cap and
+        // records durable `calls_truncated`, its parse_outcome stays Clean and
+        // `rust_file_is_opaque` must still return false.
+        let mut capped = stored.clone();
+        capped.calls_truncated = Some(CallTruncation {
+            dropped_calls: 2,
+            truncated_from_byte: 128,
+            limit: devmap_extract::treesitter::MAX_FILE_CALLS,
+        });
+        let capped_stored = capped.for_durable_store();
+        let mut resolver2 = Resolver::new();
+        resolver2.index_extractions(std::slice::from_ref(&capped_stored));
+        assert!(
+            !resolver2.rust_file_is_opaque(&capped),
+            "cleanly parsed call-capped Rust file must not be opaque"
+        );
+        assert!(
+            !resolver2.rust_file_is_opaque(&capped_stored),
+            "stored cleanly parsed call-capped Rust file must not be opaque"
+        );
+        assert!(
+            !resolver2
+                .rust_opaque_publishers
+                .contains("src/land_queue.rs"),
+            "cleanly parsed call-capped Rust file must not appear in rust_opaque_publishers"
+        );
     }
 }

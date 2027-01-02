@@ -1355,7 +1355,26 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// or axios has itself are none, the fields under the `data` of axios are, and a
 /// call with type arguments or with its URL on the next line is found. An earlier
 /// payload has the old keys, by which breaking-check blocks a correct client.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "161";
+///
+/// 162 raises `MAX_FILE_CALLS` from 30,000 to 100,000 and persists call-cap
+/// truncation in `Extraction::calls_truncated` instead of folding it into
+/// `ParseOutcome::Partial`. An earlier payload for a valid file with more than
+/// 30,000 calls dropped tail calls and stored a synthetic `Partial` error range
+/// that marked the file opaque and logged false `ERROR/MISSING` syntax errors.
+///
+/// 162 also emits C-family header `function_declarator` prototypes as first-class
+/// `ExtractedSymbol` entries with `is_declaration: true` so header edits carry
+/// normal symbol spans and `devmap-resolve` can link prototypes to `.c`
+/// definitions via `EdgeKind::Defines` and resolve `#include`-scoped calls.
+///
+/// Also under 162: a key of a Go struct literal is a reference qualified by the
+/// literal's type, `GoVar::init` keeps the initializer of a typed package
+/// variable and grouped `var (...)` specs are read, a Rust tuple pattern records
+/// which element of the initializer each name takes, and a Rust chain records
+/// the binding of its root for every chain and sees through `unwrap_or_else`.
+/// An earlier payload lacks these facts, so a file nobody edits would keep the
+/// edges of the older extractor.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "162";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

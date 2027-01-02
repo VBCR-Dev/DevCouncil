@@ -1560,3 +1560,65 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A scoped-write hint describes one call. A refused write must not leave it on
+/// the handle for the next, which a daemon makes with the whole corpus.
+#[test]
+fn a_refused_scoped_write_leaves_no_hint_for_the_next_write() {
+    let dir = tmp_dir("refused-scoped-write");
+    let store = Store::open(dir.join("devmap.sqlite")).unwrap();
+    let files = |body: &str| {
+        vec![
+            (
+                "a.py".to_string(),
+                format!("def leaf():\n    return {body}\n"),
+            ),
+            (
+                "b.py".to_string(),
+                "from a import leaf\n\ndef top():\n    return leaf() + missing()\n".to_string(),
+            ),
+        ]
+    };
+    let (extractions, resolution, analysis) = pipeline(&files("1"));
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let all = files("other()");
+    let (extractions, resolution, analysis) = pipeline(&all);
+    let opts = |affected: &[&str]| GenerationWriteOpts {
+        affected_paths: affected.iter().map(|path| path.to_string()).collect(),
+        ..Default::default()
+    };
+
+    store.set_trust_affected_resolution_scope(true);
+    store.set_scoped_resolution_slice(true);
+    store
+        .save_generation_with_metadata(
+            &extractions[..1],
+            &resolution,
+            &analysis,
+            opts(&["a.py"]),
+            "not a sha",
+        )
+        .expect_err("a head with whitespace is refused before the write begins");
+
+    store
+        .save_generation_with_metadata(
+            &extractions[..1],
+            &resolution,
+            &analysis,
+            opts(&["a.py"]),
+            "unknown",
+        )
+        .expect("a write that gave no hint must not be read as a scoped slice");
+    assert!(
+        !store.last_persist_stats().unwrap().scoped_digests,
+        "the scoped path was taken on a hint the refused write left behind"
+    );
+    assert_eq!(
+        store.latest_edges(0.0).unwrap().len(),
+        resolution.edges.len()
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}

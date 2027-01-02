@@ -26,11 +26,12 @@ pub use scoping::*;
 
 pub use arch::{
     analyze_architecture, analyze_architecture_with_context,
-    analyze_architecture_with_context_view, diff_architecture, diff_architecture_with_context,
+    analyze_architecture_with_context_view, architecture_totals_with_context,
+    architecture_totals_with_context_view, diff_architecture, diff_architecture_with_context,
     infer_layer, infer_subsystem, is_architectural_edge_kind, is_excluded_cycle_path,
     is_module_barrel, layer_rank, normalize_go_package_target, resolve_subsystem_with_context,
-    ArchAnalysis, ArchContext, ArchDiff, BoundaryConfig, BoundaryDefaults, BoundaryRule,
-    BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef, SubsystemEdge,
+    ArchAnalysis, ArchContext, ArchDiff, ArchTotals, BoundaryConfig, BoundaryDefaults,
+    BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef, SubsystemEdge,
     SubsystemGranularity, DEFAULT_LAYER_DIRECTION_ACTION, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
     SUBSYSTEM_CYCLE_CAP, SUBSYSTEM_CYCLE_EDGE_CAP,
 };
@@ -86,9 +87,12 @@ pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, Resolut
 pub use traversal::*;
 pub use unwired::{
     calibrate_unwired_confidence, extract_unwired_repo_summary, extract_wiring_file_edges,
-    unwired_candidates, unwired_candidates_from_summaries, UnwiredCandidate, UnwiredExcluded,
-    UnwiredFileSummary, UnwiredReason, UnwiredScan, UNWIRED_DIRECT_CONFIDENCE,
-    UNWIRED_ISOLATED_CYCLE_CONFIDENCE, UNWIRED_LEGACY_CONFIDENCE, UNWIRED_PEELED_CHAIN_CONFIDENCE,
+    unwired_candidates, unwired_candidates_from_summaries,
+    unwired_candidates_from_summaries_with_coverage_loss, unwired_candidates_view,
+    unwired_candidates_view_with_discovery, unwired_candidates_with_coverage_loss,
+    UnwiredCandidate, UnwiredExcluded, UnwiredFileSummary, UnwiredReason, UnwiredScan,
+    UNWIRED_DIRECT_CONFIDENCE, UNWIRED_ISOLATED_CYCLE_CONFIDENCE, UNWIRED_LEGACY_CONFIDENCE,
+    UNWIRED_PEELED_CHAIN_CONFIDENCE,
 };
 
 use devmap_extract::model::*;
@@ -187,6 +191,7 @@ fn analyze_with_packages_inner<R: ResolutionView>(
 ) -> AnalysisSummary {
     let discovery_refused_files = discovery.refused_files();
     let over_limit_files = discovery.over_limit_files();
+    let unwired_discovery_loss = discovery.unwired_coverage_loss();
     let liveness = match unresolved_summary {
         Some(summary) => liveness::analyze_liveness_with_coverage_streaming_view(
             extractions,
@@ -310,9 +315,10 @@ fn analyze_with_packages_inner<R: ResolutionView>(
             }
             scan
         },
-        unwired: Some(crate::unwired::unwired_candidates_view(
+        unwired: Some(crate::unwired::unwired_candidates_view_with_discovery(
             extractions,
             resolution,
+            unwired_discovery_loss,
         )),
     }
 }

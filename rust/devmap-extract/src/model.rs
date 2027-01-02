@@ -986,6 +986,15 @@ pub struct ExtractedSymbol {
     /// Symbols inside `#[cfg(not(test))]` blocks are explicitly NOT test-scoped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_test_scoped: bool,
+    /// Whether this symbol is a forward/interface declaration rather than a
+    /// definition (e.g. a C/C++ header function prototype).
+    ///
+    /// Declaration symbols carry normal source spans so edits on header lines
+    /// attribute directly to them, while resolution and liveness treat them as
+    /// interface declarations linked to definitions via `EdgeKind::Defines`
+    /// rather than competing definitions or dead-code candidates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_declaration: bool,
 }
 
 /// Later `#[cfg]` copy of `base`, spelled `base@<start_byte>`.
@@ -1684,6 +1693,7 @@ pub fn rust_container_accesses(
     let opened = receiver
         .strip_suffix(".unwrap")
         .or_else(|| receiver.strip_suffix(".expect"))
+        .or_else(|| receiver.strip_suffix(".unwrap_or_else"))
         .or_else(|| receiver.strip_suffix('?'));
     let access = Some(opened.unwrap_or(receiver)).filter(|access| is_chain(access));
     let called = access
@@ -1733,6 +1743,26 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// resolver `self.rt.clone()`. `Clone::clone` returns `Self`, so the local
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
+
+/// Suffix prefix on a Rust [`LocalBinding::initializer`] carrying the 0-based
+/// tuple element slot of a tuple-destructured `let` binding, e.g.
+/// `make_pair().<tuple:1>` or `make_pair()?.<tuple:0>`.
+pub const RUST_TUPLE_ELEMENT_PREFIX: &str = ".<tuple:";
+
+/// Encode a Rust initializer call shape with a 0-based tuple element index:
+/// `make_pair()` + `1` -> `make_pair().<tuple:1>`.
+pub fn encode_rust_tuple_hint(call_shape: &str, index: usize) -> String {
+    format!("{call_shape}{RUST_TUPLE_ELEMENT_PREFIX}{index}>")
+}
+
+/// Split an encoded Rust tuple-element initializer hint back into
+/// `(base_call_shape, index)`. Returns `None` if `shape` is not a tuple hint.
+pub fn split_rust_tuple_hint(shape: &str) -> Option<(&str, usize)> {
+    let body = shape.strip_suffix('>')?;
+    let (base, idx) = body.rsplit_once(RUST_TUPLE_ELEMENT_PREFIX)?;
+    let index = idx.parse::<usize>().ok()?;
+    (!base.is_empty()).then_some((base, index))
+}
 
 /// How a value-position reference accesses its target symbol.
 ///
@@ -3260,6 +3290,27 @@ pub struct Extraction {
     /// deterministic client-to-route seam resolution. Sorted and deduplicated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_client_calls: Vec<HttpClientCallSite>,
+    /// Durable record of call-site truncation when a file exceeds
+    /// `MAX_FILE_CALLS`.
+    ///
+    /// Stored separately from `parse_outcome` so a syntactically valid file
+    /// stays [`ParseOutcome::Clean`] (and non-opaque in Rust resolution) while
+    /// dead-code analysis still sees the call-cap gap after
+    /// [`Self::for_durable_store`] clears `diagnostics`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_truncated: Option<CallTruncation>,
+}
+
+/// Durable record that a file's extracted calls were truncated at the
+/// single-file call ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallTruncation {
+    /// Number of call sites dropped above the ceiling.
+    pub dropped_calls: usize,
+    /// Byte offset of the first dropped call site.
+    pub truncated_from_byte: usize,
+    /// Single-file call ceiling that triggered truncation.
+    pub limit: usize,
 }
 
 /// The schema written in one SQL routine's declaration: `audit` for `CREATE
@@ -4381,6 +4432,7 @@ impl Extraction {
             go_binary_hints: Vec::new(),
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
+            calls_truncated: self.calls_truncated.clone(),
         }
     }
 
@@ -4546,6 +4598,7 @@ impl Extraction {
             go_binary_hints: Vec::new(),
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
+            calls_truncated: self.calls_truncated,
         }
     }
 
@@ -5046,6 +5099,7 @@ mod go_interface_exemption_tests {
             return_type: None,
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         }
     }
 
@@ -5327,6 +5381,7 @@ mod go_interface_exemption_tests {
             return_type: Some("int".to_string()),
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         });
         extraction.references.push(ExtractedReference {
             name: "Base".to_string(),

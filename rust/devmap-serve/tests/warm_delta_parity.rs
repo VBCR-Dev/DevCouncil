@@ -671,3 +671,390 @@ fn drain_of_an_edit_beside_an_over_limit_file_matches_a_cold_build() {
     assert_eq!(ws.store().latest_indexed_file_paths().unwrap().len(), 2);
     ws.assert_cold_parity("drain-mixed-grown");
 }
+
+fn strip_volatile_json(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            map.remove("generation_id");
+            map.remove("timings");
+            if let Some(serde_json::Value::Object(repo)) = map.get_mut("repository") {
+                repo.remove("store");
+            }
+            for v in map.values_mut() {
+                strip_volatile_json(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                strip_volatile_json(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonical_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
+    let mut val = serde_json::to_value(value).unwrap();
+    strip_volatile_json(&mut val);
+    val
+}
+
+fn call_mcp_tools(
+    db_path: &Path,
+    store: Store,
+    calls: &[(&str, serde_json::Value)],
+) -> Vec<(String, serde_json::Value)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut input = String::new();
+        for (idx, (tool_name, args)) in calls.iter().enumerate() {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args,
+                }
+            });
+            input.push_str(&serde_json::to_string(&req).unwrap());
+            input.push('\n');
+        }
+        let slot = std::sync::Arc::new(devmap_serve::StoreSlot::ready(
+            db_path.to_path_buf(),
+            std::sync::Arc::new(store),
+        ));
+        let reader = tokio::io::BufReader::new(std::io::Cursor::new(input.into_bytes()));
+        let (server_out, mut client_out) = tokio::io::duplex(256 * 1024);
+        let serve_task = tokio::spawn(async move {
+            devmap_serve::mcp::serve_streams(slot, reader, server_out)
+                .await
+                .unwrap();
+        });
+        let mut output: Vec<u8> = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client_out, &mut output)
+            .await
+            .unwrap();
+        serve_task.await.unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let mut by_id: std::collections::BTreeMap<u64, serde_json::Value> =
+            std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let val: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = val["id"].as_u64().expect("json-rpc response id");
+            let mut sc = val["result"]["structuredContent"].clone();
+            strip_volatile_json(&mut sc);
+            by_id.insert(id, sc);
+        }
+        calls
+            .iter()
+            .enumerate()
+            .map(|(idx, (tool_name, _))| {
+                let sc = by_id
+                    .remove(&((idx + 1) as u64))
+                    .expect("missing MCP response for id");
+                ((*tool_name).to_string(), sc)
+            })
+            .collect()
+    })
+}
+
+/// Regression test for file-partitioned warm resolution state, O(affected)
+/// warm-state byte accounting, and scoped daemon persistence on both
+/// `run_incremental_build` and `drain_pending_batch`.
+///
+/// Fails before the fix because:
+/// 1. `daemon.rs` omitted `set_trust_affected_resolution_scope(true)` and
+///    `set_scoped_resolution_slice(true)`, leaving `scoped_digests == false`.
+/// 2. `WarmWorkspaceCache::retain` always ran synchronous full-heap `measure()`,
+///    incrementing `full_measures` on every warm delta edit.
+#[test]
+fn warm_delta_scoped_persist_o_affected_measure_and_full_query_parity() {
+    let ws = ParityWorkspace::new("scoped-persist-query-parity");
+
+    ws.write(
+        "src/math.ts",
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n\nexport function unusedHelper(): number {\n  return 99;\n}\n",
+    );
+    ws.write(
+        "src/service.ts",
+        "import { add } from './math';\nexport function computeTotal(x: number): number {\n  return add(x, 10);\n}\n",
+    );
+    ws.write(
+        "src/app.ts",
+        "import { computeTotal } from './service';\nexport function main(): number {\n  return computeTotal(5);\n}\n",
+    );
+
+    let daemon = ws.daemon();
+    let cold = daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    assert_eq!(cold["warm_cache_hit"], serde_json::json!(false));
+    let stats_after_cold = daemon.warm_cache().stats();
+    assert_eq!(
+        stats_after_cold.full_measures, 1,
+        "initial cold build must run one full heap measurement"
+    );
+
+    // 1. Line-moving edit via `run_incremental_build`: must use scoped
+    //    persistence digests and O(affected) size update (zero full_measures).
+    ws.write(
+        "src/math.ts",
+        "// shifted 1\n// shifted 2\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n\nexport function unusedHelper(): number {\n  return 99;\n}\n",
+    );
+    let inc = daemon
+        .run_incremental_build(DaemonBuildRequest { full: false })
+        .unwrap();
+    assert_eq!(inc["warm_cache_hit"], serde_json::json!(true));
+    assert_eq!(inc["delta_resolution"], serde_json::json!(true));
+    assert_eq!(inc["incremental_analysis"], serde_json::json!(true));
+    let persist_stats = daemon
+        .store()
+        .last_persist_stats()
+        .expect("persist stats recorded");
+    assert!(
+        persist_stats.scoped_digests,
+        "run_incremental_build warm delta must use scoped_digests fast path: {persist_stats:?}"
+    );
+    let stats_after_inc = daemon.warm_cache().stats();
+    assert_eq!(
+        stats_after_inc.full_measures, stats_after_cold.full_measures,
+        "warm delta edit must not run full-heap serde measurement"
+    );
+    assert_eq!(
+        stats_after_inc.incremental_size_updates,
+        stats_after_cold.incremental_size_updates + 1,
+        "warm delta edit must record an O(affected) incremental size update"
+    );
+
+    // 2. Line-moving edit via `drain_pending_batch`: must also use scoped
+    //    persistence digests and O(affected) size update.
+    ws.write(
+        "src/math.ts",
+        "// shifted 1\n// shifted 2\n// shifted 3\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n\nexport function unusedHelper(): number {\n  return 99;\n}\n",
+    );
+    ws.enqueue("src/math.ts");
+    assert!(daemon.drain_pending_batch().unwrap() > 0);
+    let drain_persist_stats = daemon
+        .store()
+        .last_persist_stats()
+        .expect("drain persist stats recorded");
+    assert!(
+        drain_persist_stats.scoped_digests,
+        "drain_pending_batch warm delta must use scoped_digests fast path: {drain_persist_stats:?}"
+    );
+    let stats_after_drain = daemon.warm_cache().stats();
+    assert_eq!(
+        stats_after_drain.full_measures, stats_after_inc.full_measures,
+        "drain_pending_batch warm delta must not run full-heap serde measurement"
+    );
+    assert_eq!(
+        stats_after_drain.incremental_size_updates,
+        stats_after_inc.incremental_size_updates + 1,
+        "drain_pending_batch warm delta must record an O(affected) incremental size update"
+    );
+
+    // 3. Byte-for-byte store parity + graph/analysis/architecture/MCP query parity
+    //    against a fresh cold build.
+    ws.assert_cold_parity("scoped-persist-query-parity");
+
+    let cold_dir = tmp_dir("cold-query-parity");
+    let cold_root = cold_dir.join("repo");
+    copy_dir_all(&ws.root, &cold_root);
+    let cold_db = cold_dir.join("devmap.sqlite");
+    let cold_daemon = Daemon::new(Store::open(&cold_db).unwrap(), cold_root.clone());
+    cold_daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+
+    // Direct StoreQueryEngine parity (explore, impact, dead_symbols).
+    let warm_store = ws.store();
+    let cold_store = Store::open(&cold_db).unwrap();
+    let warm_engine = devmap_query::StoreQueryEngine::new(&warm_store);
+    let cold_engine = devmap_query::StoreQueryEngine::new(&cold_store);
+    let req_str = |q: &str| devmap_query::Request {
+        query: q.to_string(),
+        token_budget: 100_000,
+        min_confidence: 0.0,
+        max_depth: 5,
+    };
+
+    let warm_explore = warm_engine.explore("add", 10, 100_000, 0.0, 5).unwrap();
+    let cold_explore = cold_engine.explore("add", 10, 100_000, 0.0, 5).unwrap();
+    assert_eq!(
+        canonical_json(&warm_explore),
+        canonical_json(&cold_explore),
+        "explore query must match cold build"
+    );
+
+    let warm_impact = warm_engine.impact(req_str("add")).unwrap();
+    let cold_impact = cold_engine.impact(req_str("add")).unwrap();
+    assert_eq!(
+        canonical_json(&warm_impact),
+        canonical_json(&cold_impact),
+        "impact query must match cold build"
+    );
+
+    let warm_dead = warm_engine.dead_symbols(100_000).unwrap();
+    let cold_dead = cold_engine.dead_symbols(100_000).unwrap();
+    assert_eq!(
+        canonical_json(&warm_dead),
+        canonical_json(&cold_dead),
+        "dead_symbols query must match cold build"
+    );
+
+    // MCP tool parity across graph, analysis, and architecture tools.
+    let mcp_calls = [
+        ("devmap_explore", serde_json::json!({ "symbol": "add" })),
+        ("devmap_impact", serde_json::json!({ "symbol": "add" })),
+        ("devmap_dead_symbols", serde_json::json!({})),
+        ("devmap_architecture", serde_json::json!({})),
+    ];
+    let warm_mcp = call_mcp_tools(&ws.db, ws.store(), &mcp_calls);
+    let cold_mcp = call_mcp_tools(&cold_db, Store::open(&cold_db).unwrap(), &mcp_calls);
+    for ((tool, warm_ans), (_, cold_ans)) in warm_mcp.iter().zip(cold_mcp.iter()) {
+        assert_eq!(
+            warm_ans, cold_ans,
+            "MCP tool {tool} response must match cold build"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&cold_dir);
+}
+
+/// Edits to one file that change what an *unedited* file resolves to, over the
+/// facts schema 162 and epoch 54 added: Go package function variables, build
+/// variants of values and struct-literal keys, C header prototypes reached
+/// through another header, and Rust factory and wrapper return types. Each step
+/// must leave what a cold build of the same tree writes.
+#[test]
+fn warm_delta_parity_when_a_declaration_moves_under_an_unedited_caller() {
+    let ws = ParityWorkspace::new("declaration-moves");
+    for (path, body) in [
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        (
+            "hook/hook.go",
+            "package hook\n\nfunc first() bool { return true }\n\nfunc second() bool { return false }\n\nvar Current func() bool = first\n",
+        ),
+        (
+            "hook/use.go",
+            "package hook\n\nfunc Use() bool { return Current() }\n",
+        ),
+        (
+            "hook/flags_unix.go",
+            "//go:build unix\n\npackage hook\n\nconst flags = 1\n",
+        ),
+        (
+            "hook/flags_other.go",
+            "//go:build !unix\n\npackage hook\n\nconst flags = 0\n",
+        ),
+        (
+            "hook/open.go",
+            "package hook\n\nfunc Open() int { return flags }\n",
+        ),
+        (
+            "hook/command.go",
+            "package hook\n\ntype Command struct {\n\trun func() bool\n}\n",
+        ),
+        (
+            "hook/table.go",
+            "package hook\n\nvar table = []Command{{run: first}}\n",
+        ),
+        ("c/api.h", "int start(int x);\n"),
+        ("c/all.h", "#include \"api.h\"\n"),
+        (
+            "c/impl.c",
+            "#include \"all.h\"\nint start(int x) { return x; }\n",
+        ),
+        (
+            "c/main.c",
+            "#include \"all.h\"\nint main(void) { return start(1); }\n",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod caller;\npub mod factory;\npub mod types;\n",
+        ),
+        (
+            "src/types.rs",
+            "pub struct Alpha;\nimpl Alpha {\n    pub fn go(&self) {}\n}\npub struct Beta;\nimpl Beta {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/factory.rs",
+            "use crate::types::{Alpha, Beta};\nuse std::sync::Mutex;\npub fn make() -> Mutex<Alpha> {\n    todo!()\n}\npub fn pair() -> (Alpha, Beta) {\n    todo!()\n}\n",
+        ),
+        (
+            "src/caller.rs",
+            "pub fn run() {\n    crate::factory::make().lock().unwrap().go();\n    let (left, _right) = crate::factory::pair();\n    left.go();\n}\n",
+        ),
+    ] {
+        ws.write(path, body);
+    }
+    let daemon = ws.daemon();
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    ws.assert_cold_parity("declaration-moves-cold");
+
+    let reaches =
+        |source: &str, target_symbol: &str| {
+            ws.store().latest_edges(0.0).unwrap().iter().any(|edge| {
+                edge.source_file == source && edge.target_symbol.ends_with(target_symbol)
+            })
+        };
+    assert!(reaches("hook/use.go", "::first"));
+    assert!(reaches("hook/table.go", "::Command.run"));
+    assert!(reaches("c/main.c", "c/impl.c::start"));
+    assert!(reaches("src/caller.rs", "::Alpha.go"));
+
+    for (label, path, body) in [
+        (
+            "go-var-initializer",
+            "hook/hook.go",
+            "package hook\n\nfunc first() bool { return true }\n\nfunc second() bool { return false }\n\nvar Current func() bool = second\n",
+        ),
+        (
+            "go-variant-loses-its-constraint",
+            "hook/flags_other.go",
+            "package hook\n\nconst other = 0\n",
+        ),
+        (
+            "go-struct-field-renamed",
+            "hook/command.go",
+            "package hook\n\ntype Command struct {\n\texec func() bool\n}\n",
+        ),
+        (
+            "c-prototype-edited",
+            "c/api.h",
+            "/* moved */\nint start(unsigned x);\n",
+        ),
+        ("c-include-removed", "c/all.h", "int unrelated(void);\n"),
+        (
+            "rust-return-types",
+            "src/factory.rs",
+            "use crate::types::{Alpha, Beta};\nuse std::sync::Mutex;\npub fn make() -> Mutex<Beta> {\n    todo!()\n}\npub fn pair() -> (Beta, Alpha) {\n    todo!()\n}\n",
+        ),
+    ] {
+        ws.write(path, body);
+        daemon
+            .run_incremental_build(DaemonBuildRequest { full: false })
+            .unwrap();
+        ws.assert_cold_parity(label);
+    }
+    assert!(reaches("hook/use.go", "::second"));
+    assert!(!reaches("hook/use.go", "::first"));
+    assert!(reaches("src/caller.rs", "::Beta.go"));
+    assert!(!reaches("src/caller.rs", "::Alpha.go"));
+
+    ws.remove("c/api.h");
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: false })
+        .unwrap();
+    ws.assert_cold_parity("c-header-deleted");
+}

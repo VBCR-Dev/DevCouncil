@@ -375,8 +375,16 @@ fn go_exported_interface_specs(extractions: &[Extraction]) -> HashMap<(&str, usi
 /// keeps this honest. Two unconstrained files declaring one name is not a build
 /// variant — it is a package that does not compile, or an extraction bug, and
 /// either way it is not evidence that the symbol is alive.
-fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &str, String)> {
-    let mut seen: HashMap<(&str, &str, String), GoVariantDeclarations<'_>> = HashMap::new();
+type GoBuildVariantKey<'a> = (&'a str, &'a str, String);
+type GoBuildVariantEntry<'a> = (&'a str, &'a ExtractedSymbol);
+
+fn go_build_variant_identities<'a>(
+    extractions: &'a [Extraction],
+) -> HashMap<GoBuildVariantKey<'a>, Vec<GoBuildVariantEntry<'a>>> {
+    let mut seen: HashMap<
+        GoBuildVariantKey<'a>,
+        (GoVariantDeclarations<'a>, Vec<GoBuildVariantEntry<'a>>),
+    > = HashMap::new();
     for ext in extractions {
         let Some((dir, package)) = go_package_key(ext) else {
             continue;
@@ -392,14 +400,14 @@ fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &st
             if !in_this_file.insert(identity.clone()) {
                 continue;
             }
-            seen.entry((dir, package, identity))
-                .or_default()
-                .declare(&ext.file_path, ext.go_build_constrained);
+            let (declared, entries) = seen.entry((dir, package, identity)).or_default();
+            declared.declare(&ext.file_path, ext.go_build_constrained);
+            entries.push((&ext.file_path, sym));
         }
     }
     seen.into_iter()
-        .filter(|(_, declared)| declared.are_variants())
-        .map(|(key, _)| key)
+        .filter(|(_, (declared, _))| declared.are_variants())
+        .map(|(key, (_, entries))| (key, entries))
         .collect()
 }
 
@@ -620,6 +628,30 @@ impl DiscoveryCoverage {
             (calls && !devmap_extract::wiring::is_vendored_path(&file.path))
                 .then_some((file.path.as_str(), language))
         })
+    }
+
+    /// The over-limit files that can hide an import edge, with their language.
+    ///
+    /// Mirrors [`Self::charged_over_limit`] for file-level unwiredness: filters
+    /// to languages supporting `Capability::Imports` and skips vendored paths,
+    /// so oversized non-code blobs or vendored bundles never degrade unwired
+    /// findings.
+    pub fn charged_over_limit_imports(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.over_limit.iter().filter_map(|file| {
+            let language = devmap_extract::detect_language(std::path::Path::new(&file.path));
+            let imports = devmap_extract::languages::capabilities_for_language(language)
+                .contains(Capability::Imports);
+            (imports && !devmap_extract::wiring::is_vendored_path(&file.path))
+                .then_some((file.path.as_str(), language))
+        })
+    }
+
+    /// Discovery-level coverage loss relevant to unwired-file scanning:
+    /// discovery-refused files plus non-vendored import-capable over-limit
+    /// files.
+    pub fn unwired_coverage_loss(&self) -> usize {
+        self.charged()
+            .saturating_add(self.charged_over_limit_imports().count())
     }
 
     /// The measurement, or `None` when none was taken. Persisted verbatim so a
@@ -2944,13 +2976,26 @@ pub fn extraction_gaps(extractions: &[Extraction]) -> Vec<ExtractionGapEntry> {
                     gap: ExtractionGap::CallBlind,
                     reason,
                 });
+            } else if let Some(trunc) = &ext.calls_truncated {
+                // Durable call-cap truncation stored separately from
+                // `parse_outcome`: the file parsed cleanly (or carries its own
+                // real syntax errors in `PartialParse`), while dropped tail
+                // calls are reported as a call-cap gap and keep dead-code
+                // confidence capping active even after `for_durable_store`
+                // clears `diagnostics`.
+                gaps.push(ExtractionGapEntry {
+                    path: ext.file_path.clone(),
+                    gap: ExtractionGap::CallBlind,
+                    reason: format!(
+                        "{}{} call site(s) were dropped at the single-file ceiling of {} \
+                         (truncated from byte {}) — calls past the cap are absent from the graph",
+                        CALLS_DROPPED_PREFIX,
+                        trunc.dropped_calls,
+                        trunc.limit,
+                        trunc.truncated_from_byte,
+                    ),
+                });
             }
-            // A language WITH a call extractor that was cut at the single-file
-            // call or reference ceiling is a `Partial` parse over the unread tail
-            // (devmap-extract carries the cut on `parse_outcome`, which is
-            // stored), and is charged by the `PartialParse` arm above. It is not
-            // read from `diagnostics` here: they are cleared before storage, so
-            // a gap built from them vanishes on a re-resolve from cached payloads.
             if !capabilities.contains(Capability::Imports) {
                 gaps.push(ExtractionGapEntry {
                     path: ext.file_path.clone(),
@@ -3333,6 +3378,15 @@ pub fn extraction_coverage(extractions: &[Extraction]) -> ExtractionCoverage {
         .filter(|ext| partial_parse_charged(ext))
         .map(|ext| ext.file_path.as_str())
         .collect();
+    let call_capped: HashSet<&str> = extractions
+        .iter()
+        .filter(|ext| {
+            a_grammar_read_this_file(ext)
+                && ext.capabilities().contains(Capability::Calls)
+                && ext.calls_truncated.is_some()
+        })
+        .map(|ext| ext.file_path.as_str())
+        .collect();
     for entry in extraction_gaps(extractions) {
         match entry.gap {
             ExtractionGap::ParseFailed => {
@@ -3362,10 +3416,12 @@ pub fn extraction_coverage(extractions: &[Extraction]) -> ExtractionCoverage {
         // policy as `blind_files` before language scoping. The rest feed the
         // per-language map that `cap_for` reads.
         // A partial parse is charged where its language extracts calls: a
-        // call-blind language is already charged as `CallBlind`, and charging
-        // the same file twice would double its weight in the share.
+        // call-blind language or call-capped file is already charged as
+        // `CallBlind`, and charging the same file twice would double its weight
+        // in the share.
         let charged_partial = entry.gap == ExtractionGap::PartialParse
-            && partial_with_calls.contains(entry.path.as_str());
+            && partial_with_calls.contains(entry.path.as_str())
+            && !call_capped.contains(entry.path.as_str());
         if charged_partial
             || matches!(
                 entry.gap,
@@ -3393,6 +3449,7 @@ pub fn extraction_coverage(extractions: &[Extraction]) -> ExtractionCoverage {
         if a_grammar_read_this_file(ext)
             && ext.capabilities().contains(Capability::Calls)
             && !partial_with_calls.contains(ext.file_path.as_str())
+            && !call_capped.contains(ext.file_path.as_str())
         {
             coverage.files_with_call_extraction += 1;
             *coverage
@@ -4392,7 +4449,8 @@ fn symbol_exemption_index<'a, R: ResolutionView>(
             };
 
         for sym in &ext.symbols {
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+            if is_never_dead_candidate(sym.kind) || sym.is_declaration || sym.name.starts_with('_')
+            {
                 continue;
             }
             let identity = dead_symbol_identity(sym, &ext.file_path);
@@ -4596,36 +4654,43 @@ fn symbol_exemption_index<'a, R: ResolutionView>(
                         .filter(|parent| exported_owners.contains(parent))
                         .map(|_| "Member of an exported type — public interface".to_string())
                 })
-                // A spurious ambiguity, not a real one: the candidates the
-                // resolver could not choose between are one identity compiled
-                // for different platforms, so the call reached whichever one
-                // this build selected.
+                // A spurious ambiguity or sibling-only reachability: the
+                // declarations are one identity compiled for different
+                // platforms, so an ambiguous call or a live sibling variant in
+                // another build-constrained file means this platform's variant
+                // is part of a live variant set.
                 //
-                // Gated on `is_ambiguously_called` deliberately. If *nothing*
-                // calls the identity it is dead in every variant, and the
-                // confident branch must keep saying so — a build constraint
-                // explains an ambiguity, never an absence of callers.
+                // Gated on `is_ambiguously_called` or a live sibling variant in
+                // `called` deliberately. If *nothing* calls or references any
+                // variant of the identity it is dead on every platform, and the
+                // confident branch must keep saying so.
                 .or_else(|| {
-                    (is_ambiguously_called
-                        && go_package_key(ext)
-                            .map(|(dir, package)| {
-                                go_build_variants.contains(&(dir, package, identity.clone()))
-                            })
-                            .unwrap_or(false))
-                    .then(|| GO_BUILD_VARIANT_REASON.to_string())
+                    go_package_key(ext)
+                        .and_then(|(dir, package)| {
+                            go_build_variants.get(&(dir, package, identity.clone()))
+                        })
+                        .is_some_and(|variants| {
+                            is_ambiguously_called
+                                || variants.iter().any(|(file, variant_sym)| {
+                                    *file != ext.file_path.as_str()
+                                        && called.has_symbol(file, variant_sym)
+                                })
+                        })
+                        .then(|| GO_BUILD_VARIANT_REASON.to_string())
                 })
-                // A Go function used as a value rather than called. Appended
-                // last, so no reason string above it changes: the arms are
-                // machine tokens in the tests that pin them.
+                // A Go function or value (`const`/`var`) used as a value rather
+                // than called. Appended last, so no reason string above it
+                // changes: the arms are machine tokens in the tests that pin
+                // them.
                 //
-                // `SymbolKind::Function` only. A method is reported under
-                // `Type.Method`, so matching a bare mention against it would mean
-                // deliberately stripping the type — and that over-exempts every
-                // same-named method of every type in the package. The
-                // `identity == name` check says the same thing structurally for
-                // any other nested shape.
+                // `SymbolKind::Function | SymbolKind::Variable` only. A method
+                // is reported under `Type.Method`, so matching a bare mention
+                // against it would mean deliberately stripping the type — and
+                // that over-exempts every same-named method of every type in
+                // the package. The `identity == name` check says the same thing
+                // structurally for any other nested shape.
                 .or_else(|| {
-                    (sym.kind == SymbolKind::Function
+                    (matches!(sym.kind, SymbolKind::Function | SymbolKind::Variable)
                         && identity == sym.name
                         && go_package_key(ext)
                             .and_then(|(dir, package)| {
@@ -4907,6 +4972,7 @@ pub(crate) fn corpus_symbol_eligibility<R: ResolutionView>(
         for sym in &ext.symbols {
             let identity = guards.canonical_identity(sym.qualified_name.as_str());
             if is_never_dead_candidate(sym.kind)
+                || sym.is_declaration
                 || sym.name.starts_with('_')
                 || guards.is_file_exempt
                 || guards.file_is_call_blind
@@ -5127,8 +5193,9 @@ fn analyze_liveness_inner<R: ResolutionView>(
         for sym in &ext.symbols {
             // `starts_with("__")` was also tested here and is subsumed by the
             // single-underscore check — dead code that no mutant could kill.
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
-                continue; // See `is_never_dead_candidate`; plus underscore-private
+            if is_never_dead_candidate(sym.kind) || sym.is_declaration || sym.name.starts_with('_')
+            {
+                continue; // See `is_never_dead_candidate`; plus header declarations & underscore-private
             }
             let canonical = guards.canonical_identity(sym.qualified_name.as_str());
             if canonical != sym.qualified_name.as_str() {
@@ -5701,6 +5768,7 @@ mod tests {
             return_type: None,
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         }
     }
 
