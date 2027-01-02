@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_REPOS = "bharathvbcr/Manvi,bharathvbcr/GitPulse";
+const DEFAULT_REPOS = "bharathvbcr/Manvi,bharathvbcr/WayLode";
 const PATCH_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SHA40_RE = /^[0-9a-f]{40}$/;
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;

@@ -126,12 +126,35 @@ test("verifyReleaseAssets fails closed when cross-platform GitPulse installers a
         tag_name: "v0.2.0-beta.2",
         draft: false,
         assets: [
-          { name: "Waylode_0.2.0-beta.2_universal.dmg" },
-          { name: "Waylode_0.2.0-beta.2_universal.app.tar.gz" },
+          { name: "Waylode_0.2.0-beta.2_aarch64.dmg" },
+          { name: "Waylode_0.2.0-beta.2_aarch64.app.tar.gz" },
         ],
       }),
     /fail-closed:.*Waylode_0\.2\.0-beta\.2_x64_en-US\.msi/,
   );
+});
+
+test("verifyReleaseAssets succeeds against WayLode v0.2.0-beta.2 assets and reports bharathvbcr/WayLode", () => {
+  const train = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "protocols/release-train/v1.json"), "utf8"),
+  );
+  const verified = verifyReleaseAssets(train, "GitPulse", "v0.2.0-beta.2", {
+    tag_name: "v0.2.0-beta.2",
+    draft: false,
+    assets: [
+      { name: "Waylode_0.2.0-beta.2_aarch64.dmg" },
+      { name: "Waylode_0.2.0-beta.2_aarch64.app.tar.gz" },
+      { name: "Waylode_0.2.0-beta.2_x64_en-US.msi" },
+      { name: "Waylode_0.2.0-beta.2_x64-setup.exe" },
+      { name: "Waylode_0.2.0-beta.2_amd64.deb" },
+      { name: "Waylode_0.2.0-beta.2_amd64.AppImage" },
+      { name: "Waylode_0.2.0-beta.2_SHA256SUMS.txt" },
+    ],
+  });
+  assert.equal(verified.repo, "bharathvbcr/WayLode");
+  assert.equal(verified.tag, "v0.2.0-beta.2");
+  assert.ok(verified.verifiedAssets.includes("Waylode_0.2.0-beta.2_aarch64.dmg"));
+  assert.ok(verified.verifiedAssets.includes("Waylode_0.2.0-beta.2_aarch64.app.tar.gz"));
 });
 
 test("dispatchReleaseTrain refuses draft releases and leaves manifest untouched", () => {

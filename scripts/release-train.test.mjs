@@ -45,7 +45,7 @@ const SAMPLE_MANIFEST = {
       pseudo_version: "v0.0.4-0.20261205023559-4bf426aeaa18",
     },
   },
-  consumers: ["bharathvbcr/Manvi", "bharathvbcr/Jarvis", "bharathvbcr/GitPulse", "bharathvbcr/gusset"],
+  consumers: ["bharathvbcr/Manvi", "bharathvbcr/Jarvis", "bharathvbcr/WayLode", "bharathvbcr/gusset"],
 };
 
 describe("release-train orchestrator", () => {
@@ -177,9 +177,9 @@ describe("release-train orchestrator", () => {
         checks: [{ name: "go-test", status: "completed", conclusion: "success" }],
       },
       {
-        repo: "bharathvbcr/GitPulse",
+        repo: "bharathvbcr/WayLode",
         prNumber: 202,
-        prUrl: "https://github.com/bharathvbcr/GitPulse/pull/202",
+        prUrl: "https://github.com/bharathvbcr/WayLode/pull/202",
         checks: [
           { name: "Frontend", status: "completed", conclusion: "success" },
           { name: "Gusset engine (Linux)", status: "completed", conclusion: "failure" },
@@ -188,9 +188,9 @@ describe("release-train orchestrator", () => {
     ]);
     assert.equal(gate.allowAutoMerge, false);
     assert.equal(gate.failingRepos.length, 1);
-    assert.equal(gate.failingRepos[0].repo, "bharathvbcr/GitPulse");
+    assert.equal(gate.failingRepos[0].repo, "bharathvbcr/WayLode");
     assert.match(gate.summaryMarkdown, /BLOCKED/);
-    assert.match(gate.summaryMarkdown, /bharathvbcr\/GitPulse/);
+    assert.match(gate.summaryMarkdown, /bharathvbcr\/WayLode/);
     assert.match(gate.summaryMarkdown, /Gusset engine \(Linux\) \(failure\)/);
   });
 
