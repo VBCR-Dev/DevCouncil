@@ -11,9 +11,8 @@ conforms to [`protocols/research-ledger/v1.schema.json`](../../protocols/researc
 
 Legacy opt-in hooks introduced before this contract (`devmap build --lsp`,
 `DEVCOUNCIL_LAPPI_ASK`) are tracked with retroactive baseline studies and
-migration notes (`devmap-build-lsp` has been evaluated and transitioned to
-`drop`; `lappi-verify-advisory` remains `grandfathered` pending owner
-decision).
+migration notes (both `devmap-build-lsp` and `lappi-verify-advisory` have
+transitioned to `drop`, leaving zero `grandfathered` studies).
 
 ## Lifecycle
 
@@ -36,7 +35,7 @@ Every `docs/research/<topic>.md` file must include these headings:
 | Study ID | Flag | Kind | Status | Owning loop | Study |
 |---|---|---|---|---|---|
 | `devmap-build-lsp` | `devmap build --lsp` | `cli_flag` | `drop` | `devmap-resolve` | [devmap-build-lsp.md](devmap-build-lsp.md) |
-| `lappi-verify-advisory` | `DEVCOUNCIL_LAPPI_ASK` | `env` | `grandfathered` | `devcouncil-verify` | [lappi-verify-advisory.md](lappi-verify-advisory.md) |
+| `lappi-verify-advisory` | `DEVCOUNCIL_LAPPI_ASK` | `env` | `drop` | `devcouncil-verify` | [lappi-verify-advisory.md](lappi-verify-advisory.md) |
 | `context-pack` | `DEVMAP_EXP_CONTEXT_PACK` | `env` | `drop` | `devmap-query` | [context-pack.md](context-pack.md) |
 | `change-risk-scoring` | `DEVMAP_EXP_CHANGE_RISK` | `env` | `drop` | `devmap-query` | [change-risk-scoring.md](change-risk-scoring.md) |
 | `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `drop` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
