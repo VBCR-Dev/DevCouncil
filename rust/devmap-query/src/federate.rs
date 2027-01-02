@@ -4615,6 +4615,32 @@ pub fn federate_dead_in_filtered(
     )
 }
 
+/// The unwired coverage loss `generation` recorded beyond what its extractions
+/// show: files discovery refused, and import-capable files over the size limit.
+///
+/// A store that cannot answer is an error, never a loss of zero: a caller that
+/// read zero would report candidates with confidence nothing supports.
+fn stored_unwired_coverage_loss(store: &Store, generation: u32) -> Result<usize> {
+    let rows = |label: &'static str, limit: usize| {
+        store
+            .coverage_gap_rows_in(generation, &[label], limit)?
+            .with_context(|| format!("generation {generation} is no longer in the store"))
+    };
+    let (_, refused) = rows(devmap_store::GAP_DISCOVERY_REFUSED, 0)?;
+    let (over_limit, _) = rows(devmap_store::GAP_OVER_LIMIT, usize::MAX)?;
+    let over_limit = over_limit
+        .into_iter()
+        .map(|(_, path, _)| devmap_analyze::OverLimitFile {
+            path,
+            bytes: 0,
+            limit: 0,
+        })
+        .collect();
+    Ok(devmap_analyze::DiscoveryCoverage::refused(refused)
+        .with_over_limit(over_limit)
+        .unwired_coverage_loss())
+}
+
 fn federate_dead_in_with_limits(
     workspace: &OpenedWorkspace,
     source_repo: Option<&str>,
@@ -4676,6 +4702,7 @@ fn federate_dead_in_with_limits(
         Refused(String),
         BudgetStopped(String),
         EdgeReadFailed(String),
+        CoverageReadFailed(String),
         EdgeDecodeFailed(String),
     }
 
@@ -5080,46 +5107,24 @@ fn federate_dead_in_with_limits(
                                 });
                                 DeadSupergraphPart::Refused(reason)
                             } else {
-                                let repo_unwired_coverage_loss = {
-                                    let refused = opened
-                                        .store
-                                        .coverage_gap_rows_in(
-                                            opened.latest_generation,
-                                            &[devmap_store::GAP_DISCOVERY_REFUSED],
-                                            0,
-                                        )
-                                        .ok()
-                                        .flatten()
-                                        .map(|(_, total)| total)
-                                        .unwrap_or(0);
-                                    let over_limit: Vec<devmap_analyze::OverLimitFile> = opened
-                                        .store
-                                        .coverage_gap_rows_in(
-                                            opened.latest_generation,
-                                            &[devmap_store::GAP_OVER_LIMIT],
-                                            usize::MAX,
-                                        )
-                                        .ok()
-                                        .flatten()
-                                        .map(|(rows, _)| {
-                                            rows.into_iter()
-                                                .map(|(_, path, _)| devmap_analyze::OverLimitFile {
-                                                    path,
-                                                    bytes: 0,
-                                                    limit: 0,
-                                                })
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    devmap_analyze::DiscoveryCoverage::refused(refused)
-                                        .with_over_limit(over_limit)
-                                        .unwired_coverage_loss()
-                                };
-                                DeadSupergraphPart::Ready {
-                                    scc_summary: Box::new(summary),
-                                    unwired_files: repo_unwired_files,
-                                    unwired_edges: repo_unwired_edges,
-                                    unwired_coverage_loss: repo_unwired_coverage_loss,
+                                match stored_unwired_coverage_loss(
+                                    &opened.store,
+                                    opened.latest_generation,
+                                ) {
+                                    Ok(repo_unwired_coverage_loss) => DeadSupergraphPart::Ready {
+                                        scc_summary: Box::new(summary),
+                                        unwired_files: repo_unwired_files,
+                                        unwired_edges: repo_unwired_edges,
+                                        unwired_coverage_loss: repo_unwired_coverage_loss,
+                                    },
+                                    Err(err) => {
+                                        supergraph_aborted
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        DeadSupergraphPart::CoverageReadFailed(format!(
+                                            "stored coverage gaps for {} could not be read: {err}",
+                                            entry.spec.name
+                                        ))
+                                    }
                                 }
                             }
                         }
@@ -5337,6 +5342,7 @@ fn federate_dead_in_with_limits(
                         }
                         DeadSupergraphPart::Refused(reason)
                         | DeadSupergraphPart::EdgeReadFailed(reason)
+                        | DeadSupergraphPart::CoverageReadFailed(reason)
                         | DeadSupergraphPart::EdgeDecodeFailed(reason) => {
                             supergraph_refused_reason = Some(reason);
                             repo_scc_summaries.clear();
@@ -7963,6 +7969,26 @@ def assert_invoice_totals(rows, expected, tolerance):
             threads.confidence <= 0.75 + 1e-6,
             "federated unwired confidence must degrade to <= 0.75, got {}",
             threads.confidence
+        );
+
+        // A gap table that cannot be read is not a repository without gaps.
+        assert!(stored_unwired_coverage_loss(&store, u32::MAX).is_err());
+        drop(store);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE generation_coverage_gaps")
+            .unwrap();
+        let unread = federate_dead_filtered(&ws_path, None, 200, None).unwrap();
+        assert!(
+            unread.unwired_candidates_detailed.is_none() && unread.unwired_excluded.is_none(),
+            "an unreadable gap table must withhold the unwired answer: {:?}",
+            unread.unwired_candidates_detailed
+        );
+        assert!(
+            serde_json::to_string(&unread)
+                .unwrap()
+                .contains("stored coverage gaps for svc could not be read"),
+            "the refusal must say what could not be read"
         );
 
         let _ = std::fs::remove_dir_all(&root);
