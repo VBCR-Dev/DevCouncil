@@ -1,0 +1,301 @@
+{
+  "contract_version": 1,
+  "cases": [
+    {
+      "name": "empty_findings_with_pr_gate_and_lappi_enforce_fast_pass",
+      "expect": {
+        "model_findings_count": 0,
+        "rejected_findings_count": 0,
+        "pr_gate_comments_count": 1,
+        "first_pass_escalated": false,
+        "first_pass_missed_on_defective_case": true,
+        "provider_name": "local",
+        "egress_class": "loopback"
+      },
+      "result": {
+        "ok": true,
+        "review_record": {
+          "schema": 2,
+          "task_id": "bench-case-1",
+          "acceptance_criterion_id": "pr-review-v1",
+          "subject_hash": "0000000000000000000000000000000000000000000000000000000000000001",
+          "criterion_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+          "harness": "manvi-serve",
+          "rubric": {
+            "path": "builtin",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000003"
+          },
+          "isolation": {
+            "probe": "not_run",
+            "detail": "LLM reviewer personas skipped via Lappi-PR first-pass triage."
+          },
+          "reviewers": [
+            {
+              "id": "lappi-pr-triage",
+              "persona": "lappi-pr-triage",
+              "model": "lappi-pr-v1",
+              "status": "completed"
+            }
+          ],
+          "findings": [],
+          "verdict": "passed"
+        },
+        "comments": [
+          {
+            "path": "src/lib.rs",
+            "line": 43,
+            "side": "RIGHT",
+            "severity": "major",
+            "persona": "manvi-checks",
+            "category": "unwired_file",
+            "body": "**[manvi-checks · major]** unwired_file: Changed file is not imported.",
+            "source": "pr_gate"
+          }
+        ],
+        "summary": "Lappi-PR fast-passed review; deterministic gate emitted 1 advisory comment.",
+        "reviewed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "budget": {
+          "ceiling_nano_usd": 2000000000,
+          "settled_nano_usd": 0,
+          "settled_calls": 0,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "inference_tier": "local",
+          "unpriced": true
+        },
+        "provider": {
+          "name": "local",
+          "endpoint_class": "loopback"
+        },
+        "lappi_first_pass": {
+          "status": "passed",
+          "reading": "model_answered",
+          "decision": "pass",
+          "escalated": false,
+          "latency_ms": 18,
+          "backend": "lappi-pr-v1",
+          "score": 0.94
+        },
+        "review_kind": "lappi_triage"
+      }
+    },
+    {
+      "name": "model_findings_with_pr_gate_and_lappi_shadow_miss",
+      "expect": {
+        "model_findings_count": 1,
+        "rejected_findings_count": 1,
+        "pr_gate_comments_count": 1,
+        "first_pass_escalated": false,
+        "first_pass_missed_on_defective_case": true,
+        "provider_name": "anthropic",
+        "egress_class": "anthropic_api"
+      },
+      "result": {
+        "ok": true,
+        "review_record": {
+          "schema": 2,
+          "task_id": "bench-case-2",
+          "acceptance_criterion_id": "pr-review-v1",
+          "subject_hash": "0000000000000000000000000000000000000000000000000000000000000004",
+          "criterion_sha256": "0000000000000000000000000000000000000000000000000000000000000005",
+          "harness": "manvi-serve",
+          "rubric": {
+            "path": "builtin",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000006"
+          },
+          "isolation": {
+            "probe": "passed",
+            "detail": "Independent reviewers executed in fresh sessions."
+          },
+          "reviewers": [
+            {
+              "id": "r-correctness",
+              "persona": "correctness",
+              "model": "claude-sonnet-4-20250514",
+              "status": "completed"
+            },
+            {
+              "id": "r-security",
+              "persona": "security",
+              "model": "claude-sonnet-4-20250514",
+              "status": "completed"
+            }
+          ],
+          "findings": [
+            {
+              "id": "f-1",
+              "severity": "major",
+              "location": "src/lib.rs:43",
+              "summary": "Unchecked unwrap on user input.",
+              "resolution": "open",
+              "quote": "raw.parse().unwrap()",
+              "persona": "correctness",
+              "category": "correctness",
+              "confidence": "high"
+            },
+            {
+              "id": "f-2",
+              "severity": "major",
+              "location": "src/lib.rs:99",
+              "summary": "Out-of-diff finding.",
+              "resolution": "open",
+              "quote": "missing_line()",
+              "persona": "security",
+              "category": "security",
+              "confidence": "medium"
+            }
+          ],
+          "verdict": "failed"
+        },
+        "comments": [
+          {
+            "path": "src/lib.rs",
+            "line": 43,
+            "side": "RIGHT",
+            "severity": "major",
+            "persona": "correctness",
+            "quote": "raw.parse().unwrap()",
+            "category": "correctness",
+            "confidence": "high",
+            "body": "Unchecked unwrap on user input."
+          },
+          {
+            "path": "src/lib.rs",
+            "line": 43,
+            "side": "RIGHT",
+            "severity": "blocker",
+            "persona": "manvi-checks",
+            "category": "stub_or_placeholder",
+            "body": "**[manvi-checks · blocker]** stub_or_placeholder: Stub detected.",
+            "source": "pr_gate"
+          }
+        ],
+        "summary": "Found 1 anchored finding and 1 pr_gate comment.",
+        "reviewed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "unanchored_findings": [
+          "f-2"
+        ],
+        "budget": {
+          "ceiling_nano_usd": 500000000,
+          "settled_nano_usd": 42000000,
+          "review_nano_usd": 42000000,
+          "settled_calls": 2,
+          "input_tokens": 1800,
+          "output_tokens": 350,
+          "inference_tier": "standard"
+        },
+        "provider": {
+          "name": "anthropic",
+          "endpoint_class": "anthropic_api"
+        },
+        "lappi_first_pass": {
+          "status": "passed",
+          "reading": "model_answered",
+          "decision": "pass",
+          "escalated": true,
+          "escalation_reason": "shadow_mode",
+          "latency_ms": 21,
+          "backend": "lappi-pr-v1",
+          "score": 0.88,
+          "shadow": true,
+          "missed_finding": true,
+          "full_review_findings": 2
+        },
+        "review_kind": "agent"
+      }
+    },
+    {
+      "name": "bedrock_escalated_enforce_with_model_finding",
+      "expect": {
+        "model_findings_count": 1,
+        "rejected_findings_count": 0,
+        "pr_gate_comments_count": 0,
+        "first_pass_escalated": true,
+        "first_pass_missed_on_defective_case": false,
+        "provider_name": "bedrock",
+        "egress_class": "aws_bedrock"
+      },
+      "result": {
+        "ok": true,
+        "review_record": {
+          "schema": 2,
+          "task_id": "bench-case-3",
+          "acceptance_criterion_id": "pr-review-v1",
+          "subject_hash": "0000000000000000000000000000000000000000000000000000000000000007",
+          "criterion_sha256": "0000000000000000000000000000000000000000000000000000000000000008",
+          "harness": "manvi-serve",
+          "rubric": {
+            "path": "builtin",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000009"
+          },
+          "isolation": {
+            "probe": "passed",
+            "detail": "Independent reviewers executed in fresh sessions."
+          },
+          "reviewers": [
+            {
+              "id": "r-correctness",
+              "persona": "correctness",
+              "model": "us.anthropic.claude-sonnet-4-20250514-v1:0",
+              "status": "completed"
+            }
+          ],
+          "findings": [
+            {
+              "id": "f-1",
+              "severity": "blocker",
+              "location": "src/lib.rs:43",
+              "summary": "Panic on untrusted input.",
+              "resolution": "open",
+              "quote": "raw.parse().unwrap()",
+              "persona": "correctness",
+              "category": "security",
+              "confidence": "high"
+            }
+          ],
+          "verdict": "failed"
+        },
+        "comments": [
+          {
+            "path": "src/lib.rs",
+            "line": 43,
+            "side": "RIGHT",
+            "severity": "blocker",
+            "persona": "correctness",
+            "quote": "raw.parse().unwrap()",
+            "category": "security",
+            "confidence": "high",
+            "body": "Panic on untrusted input."
+          }
+        ],
+        "summary": "Lappi-PR escalated to Bedrock reviewers; 1 blocker found.",
+        "reviewed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "budget": {
+          "ceiling_nano_usd": 1000000000,
+          "settled_nano_usd": 55000000,
+          "review_nano_usd": 55000000,
+          "settled_calls": 1,
+          "input_tokens": 2100,
+          "output_tokens": 410,
+          "inference_tier": "standard"
+        },
+        "provider": {
+          "name": "bedrock",
+          "endpoint_class": "aws_bedrock"
+        },
+        "lappi_first_pass": {
+          "status": "escalated",
+          "reading": "model_answered",
+          "decision": "escalate",
+          "escalated": true,
+          "escalation_reason": "lappi_escalated",
+          "latency_ms": 14,
+          "backend": "lappi-pr-v1",
+          "score": 0.92,
+          "full_review_findings": 1
+        },
+        "review_kind": "agent"
+      }
+    }
+  ]
+}

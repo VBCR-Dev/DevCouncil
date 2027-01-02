@@ -982,14 +982,15 @@ def test_live_mode_with_ablation_arms_lappi_socket_and_paired_lifts(tmp_path: Pa
         ]
     target_ranges_path.write_text(json.dumps(target_ranges), encoding="utf-8")
 
-    # Fake manvi binary that respects --no-devmap and --no-devcouncil flags using structured line-range matching
+    # Fake manvi binary that respects --no-devmap, --no-devcouncil, and --lappi-mode flags
     fake_manvi = tmp_path / "fake_manvi.py"
     fake_manvi.write_text(
         f"""#!/usr/bin/env python3
-import json, subprocess, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
 no_devmap = "--no-devmap" in args
 no_devcouncil = "--no-devcouncil" in args
+lappi_mode = args[args.index("--lappi-mode") + 1] if "--lappi-mode" in args else ""
 checkout = args[args.index("--checkout") + 1]
 base = args[args.index("--base") + 1]
 head = args[args.index("--head") + 1]
@@ -1036,6 +1037,19 @@ res = {{
     "budget": {{"input_tokens": 120, "output_tokens": 40, "unpriced": True}},
     "verdict": {{"recommendation": "changes_required" if findings else "no_concerns_found"}},
 }}
+if lappi_mode in ("enforce", "shadow") and os.environ.get("LAPPI_SOCKET"):
+    escalated = bool(ranges)
+    res["lappi_first_pass"] = {{
+        "status": "escalated" if escalated else "passed",
+        "reading": "model_answered",
+        "decision": "escalate" if escalated else "pass",
+        "escalated": True if lappi_mode == "shadow" else escalated,
+        "shadow": lappi_mode == "shadow",
+        "latency_ms": 10,
+        "backend": "test-lappi",
+        "score": 0.91,
+        "full_review_findings": len(findings),
+    }}
 print(json.dumps(res))
 sys.exit(10 if findings else 0)
 """,
@@ -1725,6 +1739,390 @@ def test_live_manvi_and_prgate_preserve_rejection_and_degradation_diagnostics(
     assert prec["rejected_finding_details"][0]["raw_path"] == "src/lib.rs"
     assert prec["rejected_finding_details"][0]["raw_line"] is None
     assert "missing or invalid line number" in prec["rejected_finding_details"][0]["reason"]
+
+
+def test_manvi_execution_profiles_fail_closed_and_forward_matching_credentials_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+
+    # Seed all sensitive env vars to verify strict scrubbing and prefix-only forwarding
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA-TEST-KEY")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-should-be-scrubbed")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-should-be-scrubbed")
+    monkeypatch.setenv("GH_TOKEN", "gho-should-be-scrubbed")
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-should-be-scrubbed")
+    monkeypatch.setenv("AZURE_OPENAI_KEY", "azure-should-be-scrubbed")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8443")
+
+    # 1. Fail-closed checks for hosted profiles
+    with pytest.raises(ValueError, match="allow_egress|egress"):
+        bench.resolve_manvi_profile("bedrock", allow_egress="", max_spend_usd=1.0)
+    with pytest.raises(ValueError, match="allow_egress|egress"):
+        bench.resolve_manvi_profile("bedrock", allow_egress="anthropic_api", max_spend_usd=1.0)
+    with pytest.raises(ValueError, match="max_spend_usd|spend"):
+        bench.resolve_manvi_profile("bedrock", allow_egress="aws_bedrock", max_spend_usd=None)
+    with pytest.raises(ValueError, match="max_spend_usd|spend"):
+        bench.resolve_manvi_profile("anthropic", allow_egress="anthropic_api", max_spend_usd=0.0)
+    with pytest.raises(ValueError, match="credential|AWS_"):
+        bench.resolve_manvi_profile("bedrock", allow_egress="aws_bedrock", max_spend_usd=1.0, environ={})
+    with pytest.raises(ValueError, match="credential|ANTHROPIC_"):
+        bench.resolve_manvi_profile("anthropic", allow_egress="anthropic_api", max_spend_usd=1.0, environ={})
+    with pytest.raises(ValueError, match="unknown|profile"):
+        bench.resolve_manvi_profile("openai", allow_egress="", max_spend_usd=1.0)
+
+    captured: list[dict] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured.append({"cmd": list(cmd), "env": dict(kwargs["env"])})
+        payload = {
+            "ok": True,
+            "review_record": {"findings": []},
+            "comments": [],
+            "budget": {"input_tokens": 100, "output_tokens": 20, "review_nano_usd": 12_000_000},
+            "provider": {"name": kwargs["env"]["MANVI_PR_REVIEW_PROVIDER"], "endpoint_class": "aws_bedrock"},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 2. Bedrock hosted profile forwards --allow-egress aws_bedrock, --max-spend-usd, and ONLY AWS_*
+    rec_bedrock = bench._run_live_manvi(
+        arm="manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=30.0,
+        sandbox_home=tmp_path / "bedrock_home",
+        manvi_provider="bedrock",
+        allow_egress="aws_bedrock",
+        max_spend_usd=0.75,
+    )
+    assert rec_bedrock["status"] == "ok"
+    assert rec_bedrock["cost_usd"] == pytest.approx(0.012)
+    b_cmd = captured[-1]["cmd"]
+    b_env = captured[-1]["env"]
+    assert "--allow-egress" in b_cmd and b_cmd[b_cmd.index("--allow-egress") + 1] == "aws_bedrock"
+    assert "--max-spend-usd" in b_cmd and b_cmd[b_cmd.index("--max-spend-usd") + 1] == "0.75"
+    assert b_env.get("AWS_ACCESS_KEY_ID") == "AKIA-TEST-KEY"
+    assert b_env.get("AWS_REGION") == "us-east-1"
+    for forbidden in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GOOGLE_API_KEY",
+        "AZURE_OPENAI_KEY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+    ):
+        assert forbidden not in b_env
+
+    # 3. Anthropic hosted profile forwards --allow-egress anthropic_api, --max-spend-usd, and ONLY ANTHROPIC_*
+    rec_anthropic = bench._run_live_manvi(
+        arm="manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=30.0,
+        sandbox_home=tmp_path / "anthropic_home",
+        manvi_provider="anthropic",
+        allow_egress="anthropic_api",
+        max_spend_usd=1.25,
+    )
+    assert rec_anthropic["status"] == "ok"
+    a_cmd = captured[-1]["cmd"]
+    a_env = captured[-1]["env"]
+    assert "--allow-egress" in a_cmd and a_cmd[a_cmd.index("--allow-egress") + 1] == "anthropic_api"
+    assert "--max-spend-usd" in a_cmd and a_cmd[a_cmd.index("--max-spend-usd") + 1] == "1.25"
+    assert a_env.get("ANTHROPIC_API_KEY") == "sk-ant-test-key"
+    for forbidden in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_REGION",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GOOGLE_API_KEY",
+        "AZURE_OPENAI_KEY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+    ):
+        assert forbidden not in a_env
+
+
+def test_native_manvi_lappi_enforce_and_shadow_arms_without_python_socket_orchestration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+
+    # Native Manvi Lappi-PR arms must NEVER call Python _query_lappi_socket
+    def _forbid_python_lappi(*args, **kwargs):
+        raise AssertionError("_query_lappi_socket must not be called for native Manvi Lappi-PR arms")
+
+    monkeypatch.setattr(bench, "_query_lappi_socket", _forbid_python_lappi)
+
+    captured: list[dict] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured.append({"cmd": list(cmd), "env": dict(kwargs["env"])})
+        mode = cmd[cmd.index("--lappi-mode") + 1] if "--lappi-mode" in cmd else ""
+        if mode == "shadow":
+            lappi_fp = {
+                "status": "passed",
+                "reading": "model_answered",
+                "decision": "pass",
+                "escalated": True,
+                "escalation_reason": "shadow_mode",
+                "latency_ms": 19,
+                "backend": "lappi-pr-v1",
+                "score": 0.89,
+                "shadow": True,
+                "missed_finding": True,
+                "full_review_findings": 1,
+            }
+            findings = [
+                {
+                    "id": "f-1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "location": "src/lib.rs:43",
+                    "quote": "raw.parse().unwrap()",
+                    "summary": "Unchecked unwrap",
+                }
+            ]
+        else:
+            lappi_fp = {
+                "status": "escalated",
+                "reading": "model_answered",
+                "decision": "escalate",
+                "escalated": True,
+                "escalation_reason": "lappi_escalated",
+                "latency_ms": 12,
+                "backend": "lappi-pr-v1",
+                "score": 0.93,
+                "full_review_findings": 1,
+            }
+            findings = [
+                {
+                    "id": "f-1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "location": "src/lib.rs:43",
+                    "quote": "raw.parse().unwrap()",
+                    "summary": "Unchecked unwrap",
+                }
+            ]
+        payload = {
+            "ok": True,
+            "review_record": {"findings": findings},
+            "comments": [],
+            "budget": {"input_tokens": 100, "output_tokens": 30, "unpriced": True},
+            "provider": {"name": "local", "endpoint_class": "loopback"},
+            "lappi_first_pass": lappi_fp,
+        }
+        return subprocess.CompletedProcess(cmd, 10, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    sock = str(tmp_path / "lappi.sock")
+    args = bench.parse_args(
+        [
+            "--mode",
+            "live",
+            "--manvi-bin",
+            "manvi",
+            "--lappi-socket",
+            sock,
+            "--arms",
+            "manvi_lappi_enforce,manvi_lappi_shadow,lappi_pr_plus_manvi_full",
+        ]
+    )
+
+    for arm, want_mode, want_esc, want_missed in (
+        ("manvi_lappi_enforce", "enforce", True, False),
+        ("manvi_lappi_shadow", "shadow", False, True),
+        ("lappi_pr_plus_manvi_full", "enforce", True, False),
+    ):
+        recs = [
+            bench._dispatch_live_arm(
+                arm=arm,
+                args=args,
+                case=case,
+                worktree_dir=tmp_path,
+                diff_text="",
+                rep=rep,
+                sandbox_home=tmp_path / f"home_{arm}_{rep}",
+            )
+            for rep in range(3)
+        ]
+        assert all(r["status"] == "ok" for r in recs)
+        assert all(r["first_pass_escalated"] is want_esc for r in recs)
+        assert all(r["first_pass_missed"] is want_missed for r in recs)
+        last_cmd = captured[-1]["cmd"]
+        last_env = captured[-1]["env"]
+        assert "--lappi-mode" in last_cmd and last_cmd[last_cmd.index("--lappi-mode") + 1] == want_mode
+        assert last_env.get("LAPPI_SOCKET") == sock
+        summary = bench.summarize_arm(arm, recs, repeats=3, rng_seed=1, n_boot=100)
+        assert summary["metrics"]["first_pass_escalation_rate"]["median"] is not None
+        assert summary["metrics"]["first_pass_miss_rate"]["median"] is not None
+
+
+def test_adapt_manvi_findings_never_falls_back_to_comments_or_rejects_pr_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+    payload = {
+        "ok": True,
+        "review_record": {"findings": []},
+        "comments": [
+            {
+                "path": "src/lib.rs",
+                "line": 43,
+                "side": "RIGHT",
+                "severity": "major",
+                "persona": "manvi-checks",
+                "category": "unwired_file",
+                "source": "pr_gate",
+                "body": "**[manvi-checks · major]** unwired_file: Changed file is not imported.",
+            }
+        ],
+        "budget": {"input_tokens": 50, "output_tokens": 10, "unpriced": True},
+        "provider": {"name": "local", "endpoint_class": "loopback"},
+    }
+    adapted, rejected, reasons, details = bench._adapt_manvi_findings_detailed(payload)
+    assert adapted == []
+    assert rejected == 0
+    assert reasons == []
+    assert details == []
+    assert bench._count_pr_gate_comments(payload) == 1
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=json.dumps(payload), stderr=""),
+    )
+    rec = bench._run_live_manvi(
+        arm="manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "gate_home",
+    )
+    assert rec["status"] == "ok"
+    assert rec["findings_count"] == 0
+    assert rec["rejected_findings"] == 0
+    assert rec["pr_gate_comments_count"] == 1
+
+
+def test_shared_golden_contract_fixture_ingestion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bench = _import_harness()
+    fixture_path = Path(__file__).resolve().parent / "testdata" / "pr_review_benchmark_contract.golden.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fixture["contract_version"] == 1
+    assert len(fixture["cases"]) >= 3
+
+    case = _sample_case()
+    for tc in fixture["cases"]:
+        payload = tc["result"]
+        expect = tc["expect"]
+        adapted, rejected, reasons, _ = bench._adapt_manvi_findings_detailed(payload)
+        assert len(adapted) == expect["model_findings_count"], tc["name"]
+        assert rejected == expect["rejected_findings_count"], tc["name"]
+        assert "missing_quote_evidence" not in reasons, tc["name"]
+        assert bench._count_pr_gate_comments(payload) == expect["pr_gate_comments_count"], tc["name"]
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, _p=payload, **kw: subprocess.CompletedProcess(a[0], 10, stdout=json.dumps(_p), stderr=""),
+        )
+        # Exercise telemetry extraction through _run_live_manvi (local profile so no creds needed)
+        rec = bench._run_live_manvi(
+            arm="manvi_lappi_enforce",
+            manvi_bin="manvi",
+            worktree_dir=tmp_path,
+            case=case,
+            rep=0,
+            rng_seed=1,
+            timeout_s=10.0,
+            sandbox_home=tmp_path / f"golden_{tc['name']}",
+            lappi_mode="enforce",
+            lappi_socket=str(tmp_path / "lappi.sock"),
+        )
+        assert rec["status"] == "ok", tc["name"]
+        assert rec["pr_gate_comments_count"] == expect["pr_gate_comments_count"], tc["name"]
+        assert rec["first_pass_escalated"] is expect["first_pass_escalated"], tc["name"]
+        assert rec["first_pass_missed"] is expect["first_pass_missed_on_defective_case"], tc["name"]
+        assert rec["observed_provider"] == expect["provider_name"], tc["name"]
+        assert rec["observed_egress_class"] == expect["egress_class"], tc["name"]
+
+
+def test_summary_provenance_metadata_and_legacy_baseline_compatibility(tmp_path: Path) -> None:
+    bench = _import_harness()
+    # Create an older baseline summary.json without provenance and with null Lappi-PR metrics
+    baseline_path = tmp_path / "legacy_baseline.json"
+    legacy_baseline = {
+        "schema_version": 1,
+        "generated_at": "2026-12-21T00:00:00+00:00",
+        "corpus_version": "1.0.0",
+        "arms": {
+            "manvi_work_review_pr": {
+                "arm": "manvi_work_review_pr",
+                "status": "verified",
+                "per_repeat": {
+                    "0": {"precision": 0.5, "recall": 0.5, "fp_per_pr": 0.2, "severity_accuracy": 0.5, "wall_clock_latency_s": 0.1, "cost_usd_per_review": 0.0},
+                    "1": {"precision": 0.5, "recall": 0.5, "fp_per_pr": 0.2, "severity_accuracy": 0.5, "wall_clock_latency_s": 0.1, "cost_usd_per_review": 0.0},
+                    "2": {"precision": 0.5, "recall": 0.5, "fp_per_pr": 0.2, "severity_accuracy": 0.5, "wall_clock_latency_s": 0.1, "cost_usd_per_review": 0.0},
+                },
+            }
+        },
+    }
+    baseline_path.write_text(json.dumps(legacy_baseline), encoding="utf-8")
+
+    out_dir = tmp_path / "out_provenance"
+    rc = bench.main(
+        [
+            "--mode",
+            "fixture-replay",
+            "--repeats",
+            "3",
+            "--n-boot",
+            "100",
+            "--arms",
+            "manvi_work_review_pr",
+            "--manvi-local-model",
+            "qwen2.5-coder-7b",
+            "--baseline",
+            str(baseline_path),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    prov = summary.get("provenance")
+    assert isinstance(prov, dict)
+    assert prov["provider"] == "local"
+    assert prov["model"] == "qwen2.5-coder-7b"
+    assert prov["egress_class"] == "loopback"
+    assert prov["lappi_mode"] == "off"
+    assert "manvi_work_review_pr" in summary["paired_deltas_vs_baseline"]
+
 
 
 
