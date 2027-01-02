@@ -10,7 +10,6 @@ to `HEAD`), recording:
   - wall-clock min-of-N with spread (`min`, `median`, `max`, `spread`)
   - peak RSS in MiB (via `os.wait4`)
   - git process spawn count and subcommand breakdown (via a counting `git` wrapper)
-  - reference baseline comparison (16.994s, 23.057s, 53.279s on DevCouncil aa5cb13e4)
 
 Every sample asserts exact `DiffCheckReport` JSON parity between arms and across
 rounds: a faster answer that disagrees with baseline is rejected.
@@ -37,11 +36,6 @@ import time
 
 ARMS = ("a", "b")
 DEFAULT_RANGES = ("HEAD~5", "HEAD~6", "HEAD~10")
-REFERENCE_BASELINES_S = {
-    "HEAD~5": 16.994,
-    "HEAD~6": 23.057,
-    "HEAD~10": 53.279,
-}
 
 
 def sha256(path: Path) -> str:
@@ -349,7 +343,6 @@ def main() -> int:
             "since_ref": ref,
             "since_sha": since_sha,
             **range_counts[ref],
-            "reference_baseline_s": REFERENCE_BASELINES_S.get(ref),
             "arms": per_arm,
             "speedup_min": (a_min / b_min) if b_min > 0 else None,
             "speedup_median": (a_med / b_med) if b_med > 0 else None,
