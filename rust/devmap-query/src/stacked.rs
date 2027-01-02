@@ -10912,6 +10912,10 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) unlocated: Vec<Unlocated>,
     /// Changed files the index leaves out by its own rules.
     pub(crate) excluded: BTreeSet<String>,
+    /// The target changes committed files under a tool state directory. They are
+    /// in no other field, so a check on paths alone cannot call this target
+    /// disjoint from another one.
+    pub(crate) dropped_state_paths: bool,
     pub(crate) truncated: bool,
 }
 
@@ -12174,6 +12178,7 @@ pub(crate) fn collect_target_dirty_nodes(
         delta_map.extend(parse_raw_diff(&diff_out));
     }
 
+    let changed_before_filter = delta_map.len();
     delta_map.retain(|path, _| {
         !devmap_extract::paths::STATE_DIR_NAMES
             .iter()
@@ -12181,6 +12186,7 @@ pub(crate) fn collect_target_dirty_nodes(
             && path != ".gitpulse"
             && !path.starts_with(".gitpulse/")
     });
+    let dropped_state_paths = delta_map.len() != changed_before_filter;
 
     let mut deltas: Vec<(String, ChangedPath)> = delta_map.into_iter().collect();
     deltas.sort_by(|a, b| a.0.cmp(&b.0));
@@ -13010,6 +13016,7 @@ pub(crate) fn collect_target_dirty_nodes(
         unindexed,
         unlocated,
         excluded,
+        dropped_state_paths,
         truncated,
     })
 }

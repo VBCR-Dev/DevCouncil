@@ -696,7 +696,8 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
         if col.truncated {
             truncated = true;
         }
-        has_unlocated_by_target.push(!col.unlocated.is_empty());
+        // Either way the target changes paths the pair pre-filter cannot see.
+        has_unlocated_by_target.push(!col.unlocated.is_empty() || col.dropped_state_paths);
         resolved_commits.push(col.commit_sha);
         gaps_by_target.push((target.clone(), (col.unindexed, col.unlocated)));
         excluded.extend(col.excluded);
@@ -7514,6 +7515,71 @@ pub fn handle(v: i32) -> i32 {
             assert!(
                 line.starts_with(&format!("{base_sha} ")),
                 "expected base-vs-target check, got: {line:?}"
+            );
+        }
+    }
+
+    /// Target collection drops state-directory paths, so the pair pre-filter
+    /// never sees them. Two branches that are disjoint everywhere else but both
+    /// edit one committed state file must still reach `git merge-tree`.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn pre_filter_still_checks_pairs_that_share_only_a_committed_state_path() {
+        for state_dir in [".devcouncil", ".devmap", ".gitpulse"] {
+            let repo = scratch_path("merge-queue-state-path");
+            let state_file = format!("{state_dir}/x");
+            std::fs::create_dir_all(repo.join("src")).unwrap();
+            std::fs::create_dir_all(repo.join(state_dir)).unwrap();
+            std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+            std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+            std::fs::write(repo.join(&state_file), "base\n").unwrap();
+            run_git_ok(&repo, &["init", "-b", "main"]);
+            run_git_ok(&repo, &["add", "-f", "."]);
+            run_git_ok(&repo, &["commit", "-m", "base"]);
+            // The fixture store lives in a state directory itself; only the
+            // state file named here is committed.
+            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/a.rs", "src/b.rs"]);
+
+            for (branch, file, state) in [
+                ("br-a", "src/a.rs", "from a\n"),
+                ("br-b", "src/b.rs", "from b\n"),
+            ] {
+                run_git_ok(&repo, &["checkout", &base_sha]);
+                run_git_ok(&repo, &["checkout", "-b", branch]);
+                let source = std::fs::read_to_string(repo.join(file)).unwrap();
+                std::fs::write(repo.join(file), format!("{source}// {branch}\n")).unwrap();
+                std::fs::write(repo.join(&state_file), state).unwrap();
+                run_git_ok(&repo, &["commit", "-am", branch]);
+            }
+            run_git_ok(&repo, &["checkout", "main"]);
+
+            let store = Store::open(&db_path).expect("open store");
+            let report = plan_merge_queue(
+                &repo,
+                &store,
+                &["br-a".to_string(), "br-b".to_string()],
+                &MergeQueuePlanOptions {
+                    base_ref: Some(base_sha),
+                    include_merge_tree: true,
+                    ..Default::default()
+                },
+            )
+            .expect("plan_merge_queue");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&repo);
+
+            assert_eq!(
+                report.has_conflicts,
+                Some(true),
+                "{state_dir}: report={report:?}"
+            );
+            assert!(
+                report
+                    .conflict_matrix
+                    .iter()
+                    .any(|pair| pair.target_a == "br-a" && pair.target_b == "br-b"),
+                "{state_dir}: {:?}",
+                report.conflict_matrix
             );
         }
     }
