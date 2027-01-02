@@ -7,6 +7,7 @@ on:
       - 'protocols/**'
       - 'backend/go_orchestrator/dc/**'
       - '.github/workflows/consumer-compat.yml'
+      - 'scripts/run-consumer-compat.mjs'
   push:
     branches: [main]
     paths:
@@ -14,6 +15,7 @@ on:
       - 'protocols/**'
       - 'backend/go_orchestrator/dc/**'
       - '.github/workflows/consumer-compat.yml'
+      - 'scripts/run-consumer-compat.mjs'
   workflow_dispatch:
 
 permissions:
@@ -26,9 +28,9 @@ concurrency:
 env:
   # Pinned consumer commits so unrelated downstream changes never mask
   # producer regressions in DevCouncil. Bump explicitly when updating targets.
-  GITPULSE_REF: 20ffb14836eba08b2986c86a355992afbdccdcfb
-  JARVIS_REF: 8179a0d97299af9871ce50d3dcc794cf9b893480
-  MANVI_REF: f13549ef90d089d9c333ba54a99f6162f90e8cfb
+  GITPULSE_REF: f22b5b2947a7a95782776d29b549ab5890f7b1b0
+  JARVIS_REF: e33410701f69c160dcc54e74bbf47bb1f55bd3b8
+  MANVI_REF: 5ea7de22b661351d1afa1367ffc16c35cd22588c
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
 
@@ -102,6 +104,11 @@ jobs:
       - name: Mark downloaded binaries executable
         run: chmod +x "${{ runner.temp }}/dc-bins/"*
 
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "20"
+
       # ── GitPulse (dcgrep live contract) ───────────────────────────────────
       - name: Checkout GitPulse (pinned, read-only)
         if: matrix.consumer == 'gitpulse'
@@ -137,8 +144,11 @@ jobs:
           WAYLODE_DCGREP_BIN: ${{ runner.temp }}/dc-bins/dcgrep
           WAYLODE_REQUIRE_LIVE_DCGREP: '1'
         run: |
-          cargo test --manifest-path src-tauri/Cargo.toml --lib \
-            engine::dcgrep::tests::live_dcgrep_contract_entrypoint -- --nocapture
+          node ../devcouncil/scripts/run-consumer-compat.mjs \
+            --runner cargo \
+            --require engine::dcgrep::tests::live_dcgrep_contract_entrypoint \
+            -- cargo test --manifest-path src-tauri/Cargo.toml --lib \
+              engine::dcgrep::tests::live_dcgrep_contract_entrypoint -- --nocapture
 
       # ── Jarvis (jarvis serve workbench handshake) ─────────────────────────
       - name: Checkout Jarvis (pinned, read-only)
@@ -198,8 +208,11 @@ jobs:
           JARVIS_TEST_ROOT: ${{ github.workspace }}/consumer
         run: |
           export PATH="$RUNNER_TEMP/dc-bins:$PATH"
-          cargo test --manifest-path desktop/Cargo.toml -p jarvis-workbench --lib \
-            transport::tests::live_backend_handshake_entrypoint -- --nocapture
+          node ../devcouncil/scripts/run-consumer-compat.mjs \
+            --runner cargo \
+            --require transport::tests::live_backend_handshake_entrypoint \
+            -- cargo test --manifest-path desktop/Cargo.toml -p jarvis-workbench --lib \
+              transport::tests::live_backend_handshake_entrypoint -- --nocapture
 
       # ── Manvi (devmap, dcverify, dcstore, dcgrep live contract) ───────────
       - name: Checkout Manvi (pinned, read-only)
@@ -234,5 +247,11 @@ jobs:
           go work init . ../../devcouncil/backend/go_orchestrator
           go work edit -replace="github.com/bharathvbcr/gusset=github.com/bharathvbcr/gusset@${gusset_ver}"
           trap 'rm -f go.work go.work.sum' EXIT
-          go test -v ./devcouncil \
-            -run 'TestLiveCompatEntrypoint|TestLiveDevmapBuildManifestStatusAndStackedSeed'
+          node ../../devcouncil/scripts/run-consumer-compat.mjs \
+            --runner go \
+            --require TestLiveCompatEntrypointDevmap \
+            --require TestLiveCompatEntrypointDCVerify \
+            --require TestLiveCompatEntrypointDCStore \
+            --require TestLiveCompatEntrypointDCGrep \
+            -- go test -v ./devcouncil \
+              -run '^(TestLiveCompatEntrypointDevmap|TestLiveCompatEntrypointDCVerify|TestLiveCompatEntrypointDCStore|TestLiveCompatEntrypointDCGrep)$'
