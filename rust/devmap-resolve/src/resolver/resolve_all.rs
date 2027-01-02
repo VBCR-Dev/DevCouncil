@@ -341,6 +341,12 @@ use devmap_extract::par_try_map_largest_first;
 /// for bare Go `ReferenceKind::Name` references that fall back to
 /// `go_build_variants`, so stored Go reference edges and dead verdicts are
 /// stale.
+/// 54 also resolves Go keyed struct literal field keys (`Command{run: ...}`,
+/// `pkg.Command{run: ...}`, and implicit nested slice/map element literals)
+/// against struct `SymbolKind::Field` nodes (and embedded struct fields),
+/// classifying external struct literals as `External` and function-local
+/// struct literals as `LocalBinding`. Stored Go reference edges and unresolved
+/// rows from earlier epochs are stale.
 pub const RESOLUTION_REUSE_EPOCH: &str = "54";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
