@@ -943,6 +943,10 @@ cargo run --release -p devmap-javalabel --manifest-path rust/Cargo.toml -- \
   -trace <checkout>/.devmap-accuracy/javalabel-trace.txt
 ```
 
+`-deadline-secs` bounds the whole run (default 7,200). When it passes, the JVM
+is killed, the files it had already reported keep their labels, the rest are
+counted in `files_missing`, and the run exits 3.
+
 `java.labels.json` beside this README is its output on the Java fixture.
 `the_java_oracle_labels_name_the_fixture_build_and_score_it` in
 `real_corpus_accuracy.rs` scores DevMap against it in CI.

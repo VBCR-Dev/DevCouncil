@@ -122,3 +122,49 @@ fn javalabel_labels_the_java_fixture_with_javac() {
         "src/com/fx/store/BaseStore.java::BaseStore.formatKey"
     )));
 }
+
+/// The budget kills a JVM that hangs, keeps the files it had already reported
+/// and counts the rest as missing, so the run reads as partial (exit 3).
+#[cfg(unix)]
+#[test]
+fn the_deadline_kills_the_shim_and_reports_the_unread_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("javalabel-deadline-{}", std::process::id()));
+    let root = dir.join("checkout");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("A.java"), "class A { void a() {} }\n").unwrap();
+    std::fs::write(root.join("B.java"), "class B { void b() {} }\n").unwrap();
+    let script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let config = JavaConfig {
+        javac: script("javac", "exit 0\n"),
+        java: script(
+            "java",
+            "[ \"$1\" = -version ] && exit 0\n\
+             echo '{\"kind\":\"start\",\"javac\":\"fake\",\"files\":2}'\n\
+             echo '{\"kind\":\"file\",\"file\":\"A.java\",\"sites\":[]}'\n\
+             printf '{\"kind\":\"file\",\"fi'\n\
+             exec sleep 120\n",
+        ),
+        overall_budget: Duration::from_secs(5),
+        ..JavaConfig::default()
+    };
+
+    let started = Instant::now();
+    let out = label_checkout(&root, &config).expect("a cut run still returns its labels");
+    let took = started.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(took < Duration::from_secs(60), "ran for {took:?}");
+    assert_eq!(out.report.files_read, 2, "{:#?}", out.report);
+    assert_eq!(out.report.files_missing, 1, "{:#?}", out.report);
+    let why = out.report.cut_short().join("; ");
+    assert!(why.contains("deadline"), "{why}");
+    assert!(out.report.balances());
+}
