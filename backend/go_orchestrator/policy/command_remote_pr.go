@@ -215,6 +215,17 @@ func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
 	return RemotePrMutation{}, false
 }
 
+// remotePrVerbReason words the refusal of a mutating `gh pr` verb. A ticket can
+// cover every one of them but edit: no plan item describes an edit (see
+// planMethod and ticketFlags), so the refusal must not send the reader after a
+// ticket that cannot be signed.
+func remotePrVerbReason(verb string) string {
+	if verb == "edit" {
+		return "Remote pull-request mutation (`gh pr edit`) is refused: no approval ticket covers it, so a person must run it."
+	}
+	return "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket."
+}
+
 func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 	if m, ok := inspectGhPrArgsFirstWord(args); ok {
 		return m, true
@@ -232,7 +243,7 @@ func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 				Action:  verb,
 				Number:  num,
 				HeadOID: headOID,
-				Reason:  "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket.",
+				Reason:  remotePrVerbReason(verb),
 			}, true
 		}
 	}
@@ -278,7 +289,7 @@ func inspectGhPrArgsFirstWord(args []shellWord) (RemotePrMutation, bool) {
 			Action:  verb,
 			Number:  num,
 			HeadOID: headOID,
-			Reason:  "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket.",
+			Reason:  remotePrVerbReason(verb),
 		}, true
 	}
 	return RemotePrMutation{}, false

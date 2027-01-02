@@ -106,6 +106,30 @@ func TestCommandGateDeniesRemotePrMutationsHard(t *testing.T) {
 	}
 }
 
+// A refusal may point at an approval ticket only when one can be signed for the
+// verb: nothing can sign `gh pr edit`.
+func TestRemotePrMutationReasonNamesATicketOnlyWhereOneExists(t *testing.T) {
+	for _, verb := range []string{"merge", "close", "ready", "reopen", "review", "edit"} {
+		_, ticketable := ticketFlags[verb]
+		for _, cmd := range []string{
+			"gh pr " + verb + " 42",
+			"gh pr -R acme/app " + verb + " 42", // found by ghCommandWordCandidates only
+		} {
+			m, ok := ParseRemotePrMutation(cmd)
+			if !ok || m.Action != verb {
+				t.Errorf("ParseRemotePrMutation(%q) = %q/%v, want %q", cmd, m.Action, ok, verb)
+				continue
+			}
+			if promised := strings.Contains(m.Reason, "requires a valid, single-use signed approval ticket"); promised != ticketable {
+				t.Errorf("%q: reason promises a ticket = %v, ticket exists = %v: %s", cmd, promised, ticketable, m.Reason)
+			}
+			if !ticketable && !strings.Contains(m.Reason, "a person must run it") {
+				t.Errorf("%q: reason does not say who can run it: %s", cmd, m.Reason)
+			}
+		}
+	}
+}
+
 func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
